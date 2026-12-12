@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build standalone ScoutDeck binaries into dist/ (or --out)."""
+"""Build standalone ScoutDeck binaries into --out (default: under the system temp dir)."""
 import sys
 
 sys.dont_write_bytecode = True
@@ -10,6 +10,7 @@ import pathlib
 import platform
 import shutil
 import subprocess
+import tempfile
 
 
 def host_target() -> tuple[str, str]:
@@ -78,10 +79,11 @@ def sign_darwin(path: pathlib.Path, identifier: str, target_os: str) -> None:
 
 
 def main() -> None:
+    default_out = str(pathlib.Path(tempfile.gettempdir()) / 'project-builds' / 'scoutdeck' / 'dist')
     parser = argparse.ArgumentParser(description='Build scoutdeck, scoutdeckctl and (on Apple Silicon macOS) scoutdeck-voice.')
     parser.add_argument('--os', choices=['darwin', 'windows', 'linux'])
     parser.add_argument('--arch', choices=['arm64', 'amd64'])
-    parser.add_argument('--out', default='dist', help='output directory (default: dist)')
+    parser.add_argument('--out', default=default_out, help='output directory (default: ' + default_out.replace('%', '%%') + ')')
     parser.add_argument('--no-voice', action='store_true', help='skip building scoutdeck-voice on Apple Silicon macOS')
     args = parser.parse_args()
 

@@ -24,8 +24,9 @@ import (
 	"github.com/aler9/goroslib"
 	"github.com/aler9/goroslib/pkg/msg"
 
-	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/gmkbenjamin/scoutdeck/internal/control"
+	"github.com/gmkbenjamin/scoutdeck/internal/proc"
+	"github.com/hajimehoshi/ebiten/v2"
 )
 
 var (
@@ -120,7 +121,7 @@ Keyboard controls (always available):
   H           return to charging station
   9/0         night vision brightness -/+
   Space       save screenshot
-  R           record video to ~/Movies/ScoutDeck
+  R           record video to %s
   G           guard mode (motion, people and pet alerts)
   Tab / F     clean HUD / full screen
   ?           show/hide controls
@@ -138,7 +139,7 @@ Robot address: pass -host <ip> once, or type it in the window. It is saved
 for next time. SSH defaults to root@<host> with your existing SSH keys.
 
 Use -input-test to check controls without connecting to a robot.
-`)
+`, mediaDirLabel())
 }
 
 func main() {
@@ -195,7 +196,7 @@ type h264Decoder struct {
 }
 
 func newH264Decoder() (*h264Decoder, error) {
-	cmd := exec.Command(
+	cmd := proc.NoWindow(exec.Command(
 		"ffmpeg",
 		"-loglevel", "warning",
 		"-fflags", "nobuffer",
@@ -206,7 +207,7 @@ func newH264Decoder() (*h264Decoder, error) {
 		"-vcodec", "mjpeg",
 		"-q:v", "3",
 		"pipe:1",
-	)
+	))
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

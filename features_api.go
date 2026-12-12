@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -376,7 +377,7 @@ func (a *application) setManualObstacleGuard(on bool) error {
 	return a.saveSettings()
 }
 
-// Say speaks text through the robot's speaker using the Mac's voice.
+// Say speaks text through the robot's speaker using the macOS voice.
 func (a *application) Say(ctx context.Context, text string) error {
 	text = strings.TrimSpace(text)
 	if text == "" || len(text) > 500 {
@@ -384,6 +385,9 @@ func (a *application) Say(ctx context.Context, text string) error {
 	}
 	if a.audio == nil {
 		return fmt.Errorf("the robot's speaker needs SSH")
+	}
+	if runtime.GOOS != "darwin" {
+		return fmt.Errorf("speaking text uses the macOS voice and is not available on %s", runtime.GOOS)
 	}
 	tmp, err := os.MkdirTemp("", "scoutdeck-say-")
 	if err != nil {

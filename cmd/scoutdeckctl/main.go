@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -61,12 +62,46 @@ func main() {
 		os.Exit(1)
 	}
 }
+
+const commandList = "status|power|drive|move|turn|stop|dock|dock-status|dock-cancel|light|screenshot|record|speaker|say|video|mic-stream|" +
+	"pose|events|guard|record-start|record-stop|routes|patrol|camera|health|mcp|shutdown"
+
+var commands = strings.Split(commandList, "|")
+
+// usageText is the top-level help: it needs neither a token nor a running app.
+func usageText() string {
+	var b strings.Builder
+	b.WriteString("scoutdeckctl controls a running ScoutDeck app through its local agent API.\n\n" +
+		"Usage: scoutdeckctl COMMAND [options]\n\nCommands:\n")
+	line := " "
+	for _, c := range commands {
+		if len(line)+1+len(c) > 76 {
+			b.WriteString(line + "\n")
+			line = " "
+		}
+		line += " " + c
+	}
+	b.WriteString(line + "\n\n" +
+		"Run \"scoutdeckctl COMMAND -h\" for a command's options.\n\n" +
+		"The API address comes from -url or SCOUTDECK_API_URL (default\n" +
+		"http://127.0.0.1:8765). The token comes from SCOUTDECK_API_TOKEN, or from the\n" +
+		"api-token file the ScoutDeck app saves on first run.\n")
+	return b.String()
+}
+
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("usage: scoutdeckctl status|power|drive|move|turn|stop|dock|dock-status|dock-cancel|light|screenshot|record|speaker|say|video|mic-stream|" +
-			"pose|events|guard|record-start|record-stop|routes|patrol|camera|health|mcp|shutdown; use COMMAND -h")
+		return errors.New("usage: scoutdeckctl " + commandList + "; use -h for help, COMMAND -h for options")
 	}
 	command := os.Args[1]
+	switch command {
+	case "-h", "-help", "--help", "help":
+		fmt.Print(usageText())
+		return nil
+	}
+	if !slices.Contains(commands, command) {
+		return fmt.Errorf("unknown command %q; run \"scoutdeckctl -h\" for the list", command)
+	}
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	base := fs.String("url", envFirst("http://127.0.0.1:8765", "SCOUTDECK_API_URL", "SCOUT_API_URL"), "loopback ScoutDeck API URL (or SCOUTDECK_API_URL)")
 	x := fs.Float64("x", 0, "strafe velocity, -0.2..0.2")

@@ -43,6 +43,7 @@ secrets*.json
 /recordings/
 /logs/
 /SCOUT_SECURITY_AUDIT_2026-11-05.md
+/TODO.md
 *.log
 *.jpg
 *.jpeg

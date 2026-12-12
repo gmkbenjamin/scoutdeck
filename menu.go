@@ -4,13 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os/exec"
 	"sync"
 	"time"
 
+	"github.com/gmkbenjamin/scoutdeck/internal/agent"
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
-	"github.com/gmkbenjamin/scoutdeck/internal/agent"
 )
 
 // textField is a single-line keyboard input.
@@ -344,7 +343,7 @@ func (m *robotMenu) update(g *Game) bool {
 			if err := a.setLANAccess(on); err != nil {
 				m.set(err.Error(), true)
 			} else if on {
-				m.set("Home Wi-Fi access on. macOS may ask to allow incoming connections: choose Allow.", false)
+				m.set("Home Wi-Fi access on. "+firewallPromptHint(), false)
 			} else {
 				m.set("Home Wi-Fi access off", false)
 			}
@@ -355,7 +354,7 @@ func (m *robotMenu) update(g *Game) bool {
 				break
 			}
 			url := "http://" + *flagAPI + "/#pair=" + code
-			if err := exec.Command("open", url).Start(); err != nil {
+			if err := openInOS(url); err != nil {
 				m.set(err.Error(), true)
 			}
 		case pressed(ebiten.KeyC):
@@ -414,7 +413,7 @@ func (m *robotMenu) applyWiFi(a *application, ssid, key string) {
 		}
 		log.Printf("robot switching to Wi-Fi %q", ssid)
 		a.lost("", fmt.Sprintf("The robot is joining %q. If it can't connect within %d minutes it restores its previous Wi-Fi and reboots. "+
-			"Put this Mac on %q, then press Tab to find the robot (its address may change).", ssid, int(agent.WiFiRevertAfter/time.Minute), ssid))
+			"Put %s on %q, then press Tab to find the robot (its address may change).", ssid, int(agent.WiFiRevertAfter/time.Minute), thisComputer(), ssid))
 	}()
 }
 
@@ -439,7 +438,7 @@ func (m *robotMenu) resetSettings(g *Game) {
 		log.Printf("robot settings reset started; hotspot %s", ssid)
 		a.suggestHost(hotspotAddress)
 		a.lost("", fmt.Sprintf("Settings reset started. The robot reboots into hotspot mode in about a minute. "+
-			"Join Wi-Fi %q (password r0123456) on this Mac, then press Enter to connect to %s.", ssid, hotspotAddress))
+			"Join Wi-Fi %q (password r0123456) on %s, then press Enter to connect to %s.", ssid, thisComputer(), hotspotAddress))
 	}()
 }
 

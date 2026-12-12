@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gmkbenjamin/scoutdeck/internal/docking"
+	"github.com/gmkbenjamin/scoutdeck/internal/proc"
 )
 
 type SSHAudio struct {
@@ -38,7 +39,7 @@ func (a *SSHAudio) command(ctx context.Context, command string) *exec.Cmd {
 		// The socket lives in the user's private ~/.ssh, not a shared temp dir.
 		args = append(args, "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/scoutdeck-%C", "-o", "ControlPersist=60")
 	}
-	cmd := exec.CommandContext(ctx, "ssh", append(args, a.destination, command)...)
+	cmd := proc.NoWindow(exec.CommandContext(ctx, "ssh", append(args, a.destination, command)...))
 	cmd.WaitDelay = time.Second
 	return cmd
 }

@@ -5,11 +5,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestWriteBCBScriptSetsRecoveryCommandOnly(t *testing.T) {
+	// The script is written for the robot's Linux; a Windows port of sh
+	// (Git's, say) would run it with Windows paths and the real sync.
+	if _, err := exec.LookPath("sh"); err != nil || runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX system to run the robot-side script")
+	}
 	dir := t.TempDir()
 	misc := filepath.Join(dir, "misc.img")
 	// Avoid flushing host APFS volumes in tests when the script invokes sync.
@@ -28,7 +34,7 @@ func TestWriteBCBScriptSetsRecoveryCommandOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("sh", "-c", writeBCBScript)
-	cmd.Env = append(os.Environ(), "MISC="+misc, "PATH="+bin+":"+os.Getenv("PATH"))
+	cmd.Env = append(os.Environ(), "MISC="+misc, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "written") {
 		t.Fatalf("%v: %s", err, out)

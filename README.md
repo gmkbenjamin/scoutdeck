@@ -25,24 +25,28 @@ MCP server.
 ## Build & Run
 
 ```sh
-python3 scripts/build.py            # builds dist/scoutdeck, dist/scoutdeckctl (+ scoutdeck-voice on Apple Silicon)
+python3 scripts/build.py --out dist # builds dist/scoutdeck, dist/scoutdeckctl (+ scoutdeck-voice on Apple Silicon)
 ./dist/scoutdeck                    # enter the robot IP in the window (saved for next time)
 ./dist/scoutdeck -host 192.168.1.97 # or pass it once; run ./dist/scoutdeck -h for all flags
 ```
 
-Or use `make build`, `go build -trimpath -o dist/scoutdeck .`, or on Windows PowerShell:
+Or use `go build -trimpath -o dist/scoutdeck .`, or on Windows PowerShell:
 
 ```powershell
-py scripts\build.py
+py scripts\build.py --out dist
 .\dist\scoutdeck.exe -host 192.168.1.97
 ```
 
 To build a release bundle (`dist/ScoutDeck.app` on macOS and `dist/scoutdeck-<os>-<arch>.zip`):
 
 ```sh
-python3 scripts/package.py                         # host OS/arch (or make package)
-python3 scripts/package.py --os windows --arch amd64
+python3 scripts/package.py --out dist                         # host OS/arch
+python3 scripts/package.py --out dist --os windows --arch amd64
 ```
+
+Without `--out`, both scripts write to `project-builds/scoutdeck/dist` under the
+system temp directory and print the paths of what they built. `make build` and
+`make package` do the same; pass `DIST_DIR=dist` to build in the source tree.
 
 Pass `--no-voice` to `build.py` or `package.py` on Apple Silicon macOS if
 building without the macOS 26 SDK.
@@ -117,7 +121,10 @@ make test
 ```
 
 Offline tests use synthetic inputs and loopback mocks (see
-[AGENT_API.md](AGENT_API.md)).
+[AGENT_API.md](AGENT_API.md)). To also record a short clip with the real
+`ffmpeg` on `PATH`, run
+`SCOUTDECK_FFMPEG_TEST=1 go test -run TestRecorderWithRealFFmpeg .`
+(in PowerShell, set `$env:SCOUTDECK_FFMPEG_TEST = "1"` first).
 
 ## Local Data
 

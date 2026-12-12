@@ -74,3 +74,43 @@ func TestClientAuthAndFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHelpAndUnknownCommandNeedNoToken(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("AppData", filepath.Join(home, "AppData"))
+	t.Setenv("SCOUTDECK_API_TOKEN", "")
+	t.Setenv("SCOUT_API_TOKEN", "")
+	t.Setenv("SCOUTDECK_API_URL", "")
+	t.Setenv("SCOUT_API_URL", "")
+	oldArgs := os.Args
+	t.Cleanup(func() { os.Args = oldArgs })
+
+	for _, arg := range []string{"-h", "--help", "-help", "help"} {
+		os.Args = []string{"scoutdeckctl", arg}
+		if err := run(); err != nil {
+			t.Fatalf("%s: %v", arg, err)
+		}
+	}
+	text := usageText()
+	for _, c := range commands {
+		if !strings.Contains(text, " "+c) {
+			t.Fatalf("usage does not list %q", c)
+		}
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if len(line) > 80 {
+			t.Fatalf("usage line is %d columns wide: %q", len(line), line)
+		}
+	}
+
+	os.Args = []string{"scoutdeckctl", "bogus"}
+	if err := run(); err == nil || !strings.Contains(err.Error(), `unknown command "bogus"`) {
+		t.Fatalf("unknown command error = %v", err)
+	}
+	os.Args = []string{"scoutdeckctl", "status"}
+	if err := run(); err == nil || !strings.Contains(err.Error(), "SCOUTDECK_API_TOKEN") {
+		t.Fatalf("status without a token = %v, want the token hint", err)
+	}
+}

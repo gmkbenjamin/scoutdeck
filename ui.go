@@ -7,10 +7,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hajimehoshi/ebiten/v2"
-	"github.com/hajimehoshi/ebiten/v2/inpututil"
 	"github.com/gmkbenjamin/scoutdeck/internal/control"
 	"github.com/gmkbenjamin/scoutdeck/internal/manual"
+	"github.com/hajimehoshi/ebiten/v2"
+	"github.com/hajimehoshi/ebiten/v2/inpututil"
 )
 
 func readInput() manual.Frame {

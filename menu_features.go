@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"image/color"
-	"os/exec"
 	"sort"
 	"strings"
 	"sync"
@@ -250,7 +249,7 @@ func (m *robotMenu) updateFeature(g *Game) {
 			}
 		case pressed(ebiten.KeyO):
 			if a.events.Dir != "" {
-				_ = exec.Command("open", a.events.Dir).Start()
+				_ = openInOS(a.events.Dir)
 			}
 		}
 		if changed {
@@ -320,7 +319,7 @@ func (m *robotMenu) updateFeature(g *Game) {
 		case pressed(ebiten.KeyR):
 			m.loadRecordings(a)
 		case pressed(ebiten.KeyO):
-			_ = exec.Command("open", mediaDir()).Start()
+			_ = openInOS(mediaDir())
 		case len(list) == 0:
 		case pressed(ebiten.KeyArrowUp):
 			m.sel, m.confirmDel = (m.sel+len(list)-1)%len(list), ""
@@ -333,7 +332,9 @@ func (m *robotMenu) updateFeature(g *Game) {
 				if err != nil {
 					return err
 				}
-				_ = exec.Command("open", path).Start()
+				if isMediaFile(path) {
+					_ = openInOS(path)
+				}
 				m.set("Saved to "+path, false)
 				return nil
 			})
@@ -470,7 +471,7 @@ func (h *hud) drawFeature(screen *ebiten.Image, g *Game, x, y, pw, ph float64) (
 		v, c = onOffCol(gs.Objects)
 		row("People and pets", "The robot's on-board model reports people, cats and dogs", v, m.sel == 2, c)
 		v, c = onOffCol(gs.Notify)
-		row("Mac notifications", "Notification Center alert with each event", v, m.sel == 3, c)
+		row(notifyRowLabel(), notifyRowHint(), v, m.sel == 3, c)
 		row("Alert cooldown", "Minimum time between alerts of the same kind", fmt.Sprintf("%ds", gs.Cooldown), m.sel == 4, colAccent)
 		row("Clear events", fmt.Sprintf("Today: %d motion · %d people · %d pets · %d other", counts["motion"], counts["person"], counts["cat"]+counts["dog"],
 			counts["patrol"]+counts["dock"]+counts["info"]), "", m.sel == 5, colText)

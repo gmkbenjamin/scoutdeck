@@ -4,7 +4,7 @@ The ScoutDeck app serves this API, and the web app, on `127.0.0.1:8765` by defau
 (`-api <loopback:port>` to change it, `-api off` to disable):
 
 ```sh
-python3 scripts/build.py                      # builds dist/scoutdeck, dist/scoutdeckctl (+ scoutdeck-voice on Apple Silicon)
+python3 scripts/build.py --out dist           # builds dist/scoutdeck, dist/scoutdeckctl (+ scoutdeck-voice on Apple Silicon)
 ./dist/scoutdeck -host 192.168.1.97           # window + API + web app
 ./dist/scoutdeck -host 192.168.1.97 -headless # API only
 ```
@@ -58,7 +58,7 @@ return 503; `/v1/status` reports `robot.connected`.
 | GET | `/v1/events?limit=50&since=RFC3339` | Event timeline, newest first: motion, person, cat, dog, patrol, dock, info |
 | GET | `/v1/events/{id}.jpg` | Snapshot stored with an event |
 | DELETE | `/v1/events` | Delete every event and snapshot |
-| POST | `/v1/record/start`, `/v1/record/stop` | Record camera and microphone to an MP4 on the Mac (`~/Movies/ScoutDeck`, at most 30 minutes) |
+| POST | `/v1/record/start`, `/v1/record/stop` | Record camera and microphone to an MP4 on the computer running ScoutDeck (`~/Movies/ScoutDeck` for `ScoutDeck.app`, otherwise the working directory; at most 30 minutes) |
 | GET | `/v1/robot-recordings` | Clips and snapshots stored on the robot by its firmware |
 | GET/DELETE | `/v1/robot-recordings/{id}` | Download (over SSH) or delete one |
 | GET/POST | `/v1/camera` | Video settings; POST `{"name":"image_night_mode","value":1}` (night vision 0 off, 1 on, 2 auto; brightness, WDR, compression) |
@@ -150,7 +150,7 @@ assistant can look, move, turn, speak, listen, dock, patrol and arm guard mode. 
 /Applications/ScoutDeck.app/Contents/MacOS/scoutdeckctl mcp
 ```
 
-It uses the same token and limits as every other agent; a person at the Mac or a
+It uses the same token and limits as every other agent; a person at the computer or a
 phone always has priority.
 
 JSON responses go to stdout, JSON errors to stderr, and failures exit nonzero.
@@ -158,7 +158,8 @@ Media output requires `-out`; existing files are never overwritten. `drive`
 issues one short lease. `dock` waits by default and emits newline-delimited JSON
 status until charging is verified; use `-wait=false` to return after acceptance.
 Interrupting a waiting dock command or losing status polling requests cancellation.
-`dock-status` and `dock-cancel` are also available. Use `COMMAND -h` for flags.
+`dock-status` and `dock-cancel` are also available. Use `scoutdeckctl -h` for the
+command list and `COMMAND -h` for flags.
 
 ## Docking and charging contract
 

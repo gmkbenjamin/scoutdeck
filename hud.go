@@ -634,7 +634,7 @@ func (h *hud) drawHelp(screen *ebiten.Image, g *Game, w float64) {
 		{"Screenshot", "Space", "A"},
 		{"Light dim / bright", "9 / 0", "D-pad down / up"},
 		{"Automatic light", "-", "X"},
-		{"Record video on the Mac", "R", "-"},
+		{"Record video on " + theComputer(), "R", "-"},
 		{"Guard mode on / off", "G", "-"},
 		{"Clean HUD / full screen", "Tab / F", "-"},
 		{"Show / hide this help", "?", "-"},
@@ -898,7 +898,7 @@ func (h *hud) drawMenu(screen *ebiten.Image, g *Game, w float64) {
 		title, footer = "Join "+m.ssid.text+"?", "Enter join      Esc back"
 		para(fmt.Sprintf("The robot will leave its current network and join %q. This session will disconnect.", m.ssid.text), colText)
 		para(fmt.Sprintf("If it isn't connected within %d minutes, the robot restores its previous Wi-Fi and reboots, so a wrong password can't strand it.", int(agent.WiFiRevertAfter/time.Minute)), colDim)
-		para("Afterwards, put this Mac on the same network and press Tab on the connect screen to find the robot.", colDim)
+		para("Afterwards, put "+thisComputer()+" on the same network and press Tab on the connect screen to find the robot.", colDim)
 	case menuReset:
 		title, footer = "Reset robot settings?", "Y reset      Esc cancel"
 		para("Runs the robot's own settings reset, then reboots it into hotspot mode.", colText)
@@ -983,11 +983,11 @@ func (h *hud) drawMenu(screen *ebiten.Image, g *Game, w float64) {
 			if pa.Err != "" {
 				para(pa.Err, colBad)
 			}
-			para("Install Tailscale on this Mac and on the iPhone/iPad, sign in to the same account, then press R.", colDim)
+			para("Install Tailscale on "+thisComputer()+" and on the iPhone/iPad, sign in to the same account, then press R.", colDim)
 			para("Or press L to allow phones on your home Wi-Fi (unencrypted HTTP on your network; devices still pair).", colDim)
-			para("On this Mac you can always press B to open ScoutDeck in a browser.", colDim)
+			para("On "+thisComputer()+" you can always press B to open ScoutDeck in a browser.", colDim)
 		default:
-			para("Tailscale is running on this Mac ("+pa.DNSName+"), but ScoutDeck isn't shared on your tailnet yet.", colText)
+			para("Tailscale is running on "+thisComputer()+" ("+pa.DNSName+"), but ScoutDeck isn't shared on your tailnet yet.", colText)
 			para("Press T to run: tailscale serve --bg --https="+pa.Port+" http://"+*flagAPI, colAccent)
 			para("Or press L to allow phones on your home Wi-Fi (unencrypted HTTP; devices still pair).", colDim)
 			para("This gives ScoutDeck a private HTTPS address only your own Tailscale devices can reach. Other services you already share are left alone.", colDim)

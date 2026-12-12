@@ -167,7 +167,7 @@ func mcpTools() []mcpTool {
 				return jsonCall(ctx, c, "GET", fmt.Sprintf("/v1/events?limit=%d", limit), nil, 10*time.Second)
 			}},
 		{Name: "scoutdeck_guard", Description: "Arm or disarm guard mode (alerts for motion, and people and pets if objects is true).",
-			InputSchema: obj(map[string]any{"armed": boolean("arm (true) or disarm (false)"), "objects": boolean("also detect people and pets with the robot's model"), "notify": boolean("macOS notifications")}, "armed"),
+			InputSchema: obj(map[string]any{"armed": boolean("arm (true) or disarm (false)"), "objects": boolean("also detect people and pets with the robot's model"), "notify": boolean("desktop notifications (macOS only)")}, "armed"),
 			call: func(ctx context.Context, c client, a map[string]any) ([]map[string]any, error) {
 				if _, ok := a["armed"].(bool); !ok {
 					return nil, fmt.Errorf("armed must be a boolean")
@@ -188,7 +188,7 @@ func mcpTools() []mcpTool {
 				}
 				return jsonCall(ctx, c, "POST", "/v1/routes/"+url.PathEscape(route)+"/run", nil, 15*time.Second)
 			}},
-		{Name: "scoutdeck_record", Description: "Start or stop recording video and sound to the Mac (Movies/ScoutDeck).",
+		{Name: "scoutdeck_record", Description: "Start or stop recording video and sound on the computer running ScoutDeck.",
 			InputSchema: obj(map[string]any{"action": map[string]any{"type": "string", "enum": []string{"start", "stop"}}}, "action"),
 			call: func(ctx context.Context, c client, a map[string]any) ([]map[string]any, error) {
 				action := fmt.Sprint(a["action"])
@@ -258,8 +258,8 @@ func serveMCP(ctx context.Context, c client, in io.Reader, out io.Writer) error 
 				"protocolVersion": version,
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo":      map[string]any{"name": "scoutdeck", "version": "1.0"},
-				"instructions": "Tools for a Moorebot Scout robot through the ScoutDeck Mac app. Use scoutdeck_look to see, scoutdeck_move and scoutdeck_turn " +
-					"for measured movement, scoutdeck_stop to stop. A person at the Mac or phone always has priority over your commands.",
+				"instructions": "Tools for a Moorebot Scout robot through the ScoutDeck desktop app. Use scoutdeck_look to see, scoutdeck_move and scoutdeck_turn " +
+					"for measured movement, scoutdeck_stop to stop. A person at the computer or phone always has priority over your commands.",
 			}, nil)
 		case "ping":
 			err = reply(req.ID, map[string]any{}, nil)

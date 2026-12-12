@@ -12,6 +12,7 @@ func TestSaveSettingsConcurrentPreservesLatestValidJSON(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("AppData", home) // os.UserConfigDir on Windows
 
 	a := &application{settings: settings{Host: "192.168.1.50"}}
 	var wg sync.WaitGroup

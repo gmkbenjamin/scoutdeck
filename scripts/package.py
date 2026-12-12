@@ -18,10 +18,11 @@ import build
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description='Package ScoutDeck.app (macOS) or Windows zip release into dist/.')
+    default_out = str(pathlib.Path(tempfile.gettempdir()) / 'project-builds' / 'scoutdeck' / 'dist')
+    parser = argparse.ArgumentParser(description='Package ScoutDeck.app (macOS) or Windows zip release.')
     parser.add_argument('--os', choices=['darwin', 'windows'])
     parser.add_argument('--arch', choices=['arm64', 'amd64'])
-    parser.add_argument('--out', default='dist', help='output directory (default: dist)')
+    parser.add_argument('--out', default=default_out, help='output directory (default: ' + default_out.replace('%', '%%') + ')')
     parser.add_argument('--no-voice', action='store_true', help='skip building scoutdeck-voice on Apple Silicon macOS')
     args = parser.parse_args()
 

@@ -1,10 +1,13 @@
 .PHONY: build package vet test icon clean
 
+TMP_BASE := $(patsubst %/,%,$(or $(TMPDIR),/tmp))
+DIST_DIR ?= $(TMP_BASE)/project-builds/scoutdeck/dist
+
 build:
-	python3 scripts/build.py
+	python3 scripts/build.py --out "$(DIST_DIR)"
 
 package:
-	python3 scripts/package.py
+	python3 scripts/package.py --out "$(DIST_DIR)"
 
 vet:
 	go vet ./...
@@ -27,4 +30,4 @@ icon:
 	rm -rf "$$tmp"
 
 clean:
-	rm -rf dist
+	rm -rf dist "$(DIST_DIR)"

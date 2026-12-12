@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gmkbenjamin/scoutdeck/internal/control"
+	"github.com/gmkbenjamin/scoutdeck/internal/proc"
 )
 
 type Microphone struct {
@@ -63,7 +64,7 @@ capture:
 			encoded.Write(data)
 		}
 	}
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-f", "aac", "-i", "pipe:0", "-t", strconv.Itoa(seconds), "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1")
+	cmd := proc.NoWindow(exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-f", "aac", "-i", "pipe:0", "-t", strconv.Itoa(seconds), "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"))
 	cmd.Stdin = &encoded
 	cmd.WaitDelay = time.Second
 	var stderr bytes.Buffer
@@ -100,8 +101,8 @@ func (a *API) microphonePCM(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	ch, unsub := a.Media.SubscribeAudio()
 	defer unsub()
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-fflags", "nobuffer", "-probesize", "32", "-analyzeduration", "0",
-		"-f", "aac", "-i", "pipe:0", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1")
+	cmd := proc.NoWindow(exec.CommandContext(ctx, "ffmpeg", "-v", "error", "-fflags", "nobuffer", "-probesize", "32", "-analyzeduration", "0",
+		"-f", "aac", "-i", "pipe:0", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"))
 	cmd.WaitDelay = time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-var flagLAN = flag.Bool("lan", false, "also serve the web app on this Mac's home Wi-Fi addresses (saved; toggle with M > Phone & tablet > L)")
+var flagLAN = flag.Bool("lan", false, "also serve the web app on "+thisComputer()+"'s home Wi-Fi addresses (saved; toggle with M > Phone & tablet > L)")
 
 // Phone addresses: the HUD always shows how a phone or tablet can reach the
 // web app. Tailscale (HTTPS, any network) is preferred; "home Wi-Fi access"
@@ -69,7 +69,7 @@ func privateIPv4s() []string {
 func lanOnly(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" {
-			http.Error(w, "the agent API is only available on this Mac", http.StatusForbidden)
+			http.Error(w, "the agent API is only available on the computer running ScoutDeck", http.StatusForbidden)
 			return
 		}
 		if r.URL.Path == "/v1/shutdown" {

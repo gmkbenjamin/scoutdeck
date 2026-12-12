@@ -1,5 +1,5 @@
 "use strict";
-// ScoutDeck web HUD. Talks to the Mac app's agent API with a same-origin session cookie.
+// ScoutDeck web HUD. Talks to the desktop app's agent API with a same-origin session cookie.
 
 const $ = (id) => document.getElementById(id);
 // Touch devices (iPhone, iPad, even with a keyboard) get the on-screen joystick.
@@ -173,7 +173,7 @@ async function pollStatus() {
   } catch (err) {
     if (err.message !== "not paired") {
       app.dataset.state = "offline";
-      $("stageMsg").textContent = "Can't reach the ScoutDeck app on the Mac";
+      $("stageMsg").textContent = "Can't reach the ScoutDeck app on the computer";
     }
   }
 }
@@ -575,8 +575,8 @@ async function drawMap() {
 // ---------- Recording, guard, turn ----------
 async function toggleRec() {
   try {
-    if (state.recording) { const r = await api("/v1/record/stop", { method: "POST" }); toast("Saved on the Mac: " + r.file.split("/").pop(), "good"); }
-    else { await api("/v1/record/start", { method: "POST" }); toast("Recording on the Mac"); }
+    if (state.recording) { const r = await api("/v1/record/stop", { method: "POST" }); toast("Saved on the computer: " + r.file.split(/[\\/]/).pop(), "good"); }
+    else { await api("/v1/record/start", { method: "POST" }); toast("Recording on the computer"); }
     pollStatus();
   } catch (err) { toast(err.message, "bad"); }
 }
@@ -611,7 +611,7 @@ const talk = { stream: null, ctx: null, node: null, chunks: [], rate: 48000, act
 async function talkStart() {
   if (talk.active) return;
   if (!navigator.mediaDevices || !window.isSecureContext) {
-    toast("Talking needs the HTTPS (Tailscale) address or this Mac's own browser", "bad");
+    toast("Talking needs the HTTPS (Tailscale) address or the computer's own browser", "bad");
     return;
   }
   talk.active = true; talk.chunks = []; talk.started = Date.now();
@@ -880,7 +880,7 @@ function drawBattery(samples) {
   for (const p of [25, 50, 75]) { const y = H - 20 - (H - 30) * p / 100; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); ctx.fillText(p + "%", 4, y - 4); }
   const t0 = Date.now() - 86400000;
   const x = (t) => W * (Date.parse(t) - t0) / 86400000, y = (p) => H - 20 - (H - 30) * p / 100;
-  if (samples.length < 2) { ctx.textAlign = "center"; ctx.fillText("Collecting… one sample a minute while the Mac app is connected", W / 2, H / 2); ctx.textAlign = "left"; return; }
+  if (samples.length < 2) { ctx.textAlign = "center"; ctx.fillText("Collecting… one sample a minute while the ScoutDeck app is connected", W / 2, H / 2); ctx.textAlign = "left"; return; }
   ctx.lineWidth = 3; ctx.lineJoin = "round";
   for (let i = 1; i < samples.length; i++) {
     const a = samples[i - 1], b = samples[i];

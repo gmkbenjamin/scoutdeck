@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/gmkbenjamin/scoutdeck/internal/proc"
 )
 
 // Remote access for phones and tablets goes through `tailscale serve`, which
@@ -25,9 +27,10 @@ func tailscaleCLI() (string, error) {
 	if p, err := exec.LookPath("tailscale"); err == nil {
 		return p, nil
 	}
-	const app = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-	if _, err := exec.LookPath(app); err == nil {
-		return app, nil
+	for _, app := range tailscaleFallbackPaths() {
+		if _, err := exec.LookPath(app); err == nil {
+			return app, nil
+		}
 	}
 	return "", fmt.Errorf("Tailscale is not installed")
 }
@@ -39,7 +42,7 @@ func tailscaleJSON(ctx context.Context, out any, args ...string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	data, err := exec.CommandContext(ctx, cli, args...).Output()
+	data, err := proc.NoWindow(exec.CommandContext(ctx, cli, args...)).Output()
 	if err != nil {
 		return fmt.Errorf("tailscale %s: %w", strings.Join(args, " "), err)
 	}
@@ -100,15 +103,9 @@ func enablePhoneAccess(ctx context.Context, apiAddr string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, cli, "serve", "--bg", "--https="+port, "http://"+apiAddr).CombinedOutput()
+	out, err := proc.NoWindow(exec.CommandContext(ctx, cli, "serve", "--bg", "--https="+port, "http://"+apiAddr)).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("tailscale serve failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
-}
-
-func copyToClipboard(text string) error {
-	cmd := exec.Command("pbcopy")
-	cmd.Stdin = strings.NewReader(text)
-	return cmd.Run()
 }

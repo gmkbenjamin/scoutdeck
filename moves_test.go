@@ -4,7 +4,6 @@ import (
 	"context"
 	"math"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,6 +64,7 @@ func newTestApp(t *testing.T) *application {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("AppData", home) // os.UserConfigDir on Windows
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	a := &application{
@@ -340,6 +340,7 @@ func TestStartDockAsyncAndMutualExclusion(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("HOME", home)
 		t.Setenv("XDG_CONFIG_HOME", home)
+		t.Setenv("AppData", home) // os.UserConfigDir on Windows
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -456,6 +457,7 @@ func TestSyncObjectDetectorAndSetGuardRace(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("AppData", home) // os.UserConfigDir on Windows
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -530,13 +532,7 @@ func TestDisconnectConcurrentWithStopAllStartDockAndWatchMaster(t *testing.T) {
 }
 
 func TestRecorderStatusAndSequentialStartFeedStopRace(t *testing.T) {
-	binDir := t.TempDir()
-	ffmpeg := filepath.Join(binDir, "ffmpeg")
-	script := "#!/bin/sh\nout=\"\"\nfor a in \"$@\"; do out=\"$a\"; done\ncat <&3 >/dev/null 2>/dev/null &\nexec cat > \"$out\"\n"
-	if err := os.WriteFile(ffmpeg, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake ffmpeg: %v", err)
-	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installFakeFFmpeg(t, fakePlain)
 
 	t.Run("status_non_blocking_during_audio_wait", func(t *testing.T) {
 		media.PutFrame([]byte("jpeg"))
@@ -632,6 +628,24 @@ func TestRecorderStatusAndSequentialStartFeedStopRace(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 
+			// Cycle 0 stops at once, possibly before ffmpeg has opened its
+			// audio input; cycle 1 first waits until audio has arrived.
+			if cycle == 1 {
+				deadline := time.Now().Add(15 * time.Second)
+				for {
+					if st, err := os.Stat(path + ".audio"); err == nil && st.Size() > 0 {
+						break
+					}
+					if time.Now().After(deadline) {
+						cancel()
+						<-feedDone
+						_, _ = rec.Stop()
+						t.Fatal("ffmpeg received no audio")
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+
 			stoppedPath, err := rec.Stop()
 			cancel()
 			<-feedDone
@@ -643,6 +657,9 @@ func TestRecorderStatusAndSequentialStartFeedStopRace(t *testing.T) {
 			}
 			if st := rec.status(); st.Active {
 				t.Fatalf("cycle %d status still active after Stop", cycle)
+			}
+			if st, err := os.Stat(path + ".audio"); err != nil || st.Size() == 0 {
+				t.Fatalf("cycle %d: ffmpeg received no audio (%v)", cycle, err)
 			}
 			// Different timestamped names per second or ensure next cycle filename differs:
 			time.Sleep(1100 * time.Millisecond)

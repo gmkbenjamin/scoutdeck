@@ -18,13 +18,13 @@ import (
 	"github.com/aler9/goroslib"
 	"github.com/aler9/goroslib/pkg/msgs/geometry_msgs"
 	"github.com/aler9/goroslib/pkg/msgs/std_msgs"
-	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/gmkbenjamin/scoutdeck/internal/agent"
 	"github.com/gmkbenjamin/scoutdeck/internal/control"
 	"github.com/gmkbenjamin/scoutdeck/internal/docking"
 	"github.com/gmkbenjamin/scoutdeck/internal/events"
 	"github.com/gmkbenjamin/scoutdeck/internal/motion"
 	"github.com/gmkbenjamin/scoutdeck/internal/web"
+	"github.com/hajimehoshi/ebiten/v2"
 )
 
 var flagAPI = flag.String("api", "127.0.0.1:8765", "loopback address for the agent API and web app, or \"off\" (token: SCOUTDECK_API_TOKEN or the saved api-token)")
@@ -477,7 +477,9 @@ func (a *application) startAPI() error {
 	}
 	a.apiToken = token
 	api := &agent.API{Token: token, Control: &a.control, Media: media, Status: a.status, Action: a.action, Shutdown: a.cancel}
-	api.StartDock = func(seconds int) (any, error) { return a.startDock(a.connContext(), time.Duration(seconds)*time.Second) }
+	api.StartDock = func(seconds int) (any, error) {
+		return a.startDock(a.connContext(), time.Duration(seconds)*time.Second)
+	}
 	api.DockStatus = func() any {
 		if d := a.dockManager(); d != nil {
 			return d.Snapshot()
@@ -726,9 +728,9 @@ func (a *application) status() any {
 	phase, connErr, t := a.connState()
 	robot := map[string]any{"connected": a.ready.Load(), "host": t.Host, "ssh": t.SSH != ""}
 	if !a.ready.Load() {
-		robot["message"] = "The ScoutDeck app on the Mac isn't connected to the robot."
+		robot["message"] = "The ScoutDeck app on " + theComputer() + " isn't connected to the robot."
 		if phase == connConnecting {
-			robot["message"] = "The Mac is connecting to the robot…"
+			robot["message"] = "ScoutDeck on " + theComputer() + " is connecting to the robot…"
 		} else if connErr != "" {
 			robot["message"] = "Robot offline: " + connErr
 		}
