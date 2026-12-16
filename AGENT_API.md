@@ -25,8 +25,10 @@ CORS. The paired web app instead uses an HttpOnly, SameSite=Strict session cooki
 derived from the token; it can only change state from its own origin and cannot
 call `/v1/shutdown`. Rotating the token (delete the file) unpairs all browsers.
 
-While the app is not connected to a robot, endpoints other than `/v1/status`
-return 503; `/v1/status` reports `robot.connected`.
+While the app is not connected to a robot, endpoints that need the robot
+return 503; `/v1/status` reports `robot.connected`. `/v1/status`, `/v1/shutdown`,
+`/v1/autodock`, `/v1/guard`, `/v1/obstacle-guard`, `/v1/routes` (the list only)
+and `/v1/events` (with its snapshots) still answer.
 
 ## Commands and observations
 
@@ -42,7 +44,7 @@ return 503; `/v1/status` reports `robot.connected`.
 | GET | `/v1/autodock` | Auto-dock on low battery: `{"enabled":false,"threshold":20}` |
 | POST | `/v1/autodock` | JSON `{"enabled":true,"threshold":20}` (10–50); saved with the app settings |
 | GET | `/v1/microphone.pcm` | Continuous 16 kHz mono s16le PCM decoded from the robot microphone (needs `ffmpeg`) |
-| GET | `/v1/power` | Fresh SSH read of battery driver status; external power is true for Charging or Full |
+| GET | `/v1/power` | Fresh SSH read of battery driver status; external power is true for Charging, Full or Not charging |
 | GET | `/v1/screenshot.jpg` | Latest JPEG; HTTP 503 if unavailable or older than three seconds |
 | GET | `/v1/video.mjpeg` | Multipart MJPEG, up to 10 frames/sec; reconnect after a camera outage |
 | GET | `/v1/microphone.aac` | Live AAC/ADTS audio from `/CoreNode/aac`; close the HTTP request to stop |
