@@ -62,6 +62,7 @@ var (
 	media              = &control.Media{}
 	batteryMu          sync.RWMutex
 	batteryAt          time.Time
+	batteryPluggedAt   time.Time // first charging report after one on battery
 	showHelp           bool
 )
 
@@ -534,12 +535,20 @@ func repairH264Bitstream(annexB []byte) []byte {
 	return out
 }
 
+// setChargeState notes a battery report's charge state. Callers hold batteryMu.
+func setChargeState(state int, now time.Time) {
+	if batteryChargeState == 1 && (state == 0 || state == 2) {
+		batteryPluggedAt = now
+	}
+	batteryChargeState = state
+}
+
 func onBatteryStatus(msg *status) {
 	batteryMu.Lock()
 	defer batteryMu.Unlock()
 	batteryAt = time.Now()
 	if len(msg.Status) > 0 {
-		batteryChargeState = int(msg.Status[0])
+		setChargeState(int(msg.Status[0]), batteryAt)
 	}
 	if len(msg.Status) > 1 {
 		batteryPercent = int(msg.Status[1])

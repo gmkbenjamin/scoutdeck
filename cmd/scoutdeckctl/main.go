@@ -28,6 +28,14 @@ type client struct {
 	http        *http.Client
 }
 
+// recordStopTimeout is above the longest time the app takes to finish a
+// recording: about 77 s for 30 minutes on a very slow disk.
+const recordStopTimeout = 90 * time.Second
+
+// maxJSONReply is above the longest answer the app gives: 50 routes of 2000
+// steps, about 20 MB if every number has all its digits.
+const maxJSONReply = 32 << 20
+
 func (c client) request(ctx context.Context, method, path string, body []byte, kind string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, bytes.NewReader(body))
 	if err != nil {
@@ -54,7 +62,7 @@ func (c client) json(ctx context.Context, method, path string, body []byte) ([]b
 		return nil, err
 	}
 	defer res.Body.Close()
-	return io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	return io.ReadAll(io.LimitReader(res.Body, maxJSONReply))
 }
 func main() {
 	if err := run(); err != nil {
@@ -182,6 +190,9 @@ func run() error {
 		}
 	case "record-start", "record-stop":
 		method, path = "POST", "/v1/record/"+strings.TrimPrefix(command, "record-")
+		if command == "record-stop" {
+			timeoutFor = recordStopTimeout
+		}
 	case "patrol":
 		if *name == "" {
 			return errors.New("patrol needs -name ROUTE (see scoutdeckctl routes)")

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -44,8 +45,21 @@ func TestRecorderWithRealFFmpeg(t *testing.T) {
 		t.Fatalf("ffmpeg rejected the probe frame: %v", err)
 	}
 	t.Logf("ffmpeg takes -thread_queue_size for inputs: %v", inputQueueSupported(context.Background(), ffmpeg))
-	adts, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
-		"-c:a", "aac", "-f", "adts", "pipe:1").Output()
+	t.Run("steady", func(t *testing.T) { recordWithRealFFmpeg(t, "44100", "1", 0, false) })
+	// The microphone drops out: the picture goes on after audioGap.
+	const long = audioGap + 3500*time.Millisecond
+	t.Run("gap", func(t *testing.T) { recordWithRealFFmpeg(t, "16000", "1", long, false) })
+	t.Run("gap in stereo", func(t *testing.T) { recordWithRealFFmpeg(t, "44100", "2", long, false) })
+	// The packets are held back and then delivered at once.
+	t.Run("late", func(t *testing.T) { recordWithRealFFmpeg(t, "16000", "1", 1500*time.Millisecond, true) })
+	t.Run("very late", func(t *testing.T) { recordWithRealFFmpeg(t, "16000", "1", long, true) })
+}
+
+// recordWithRealFFmpeg records 2.5 s, the microphone being quiet for gap
+// after the first second. Its packets of that time are lost, or late.
+func recordWithRealFFmpeg(t *testing.T, rate, channels string, gap time.Duration, late bool) {
+	adts, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+		"-ar", rate, "-ac", channels, "-c:a", "aac", "-f", "adts", "pipe:1").Output()
 	if err != nil {
 		t.Fatalf("generating test audio: %v", err)
 	}
@@ -70,14 +84,16 @@ func TestRecorderWithRealFFmpeg(t *testing.T) {
 	defer cancel()
 	t.Cleanup(func() { media.PutFrame(nil) })
 	media.PutFrame(jpegs[0])
+	_, packetLength := silentADTS(packets[0])
+	var quiet atomic.Bool
 	feedDone := make(chan struct{})
 	go func() {
 		defer close(feedDone)
 		video := time.NewTicker(40 * time.Millisecond)
 		defer video.Stop()
-		audio := time.NewTicker(23 * time.Millisecond) // one 1024-sample packet at 44.1 kHz
+		audio := time.NewTicker(packetLength)
 		defer audio.Stop()
-		v, a := 0, 0
+		v, a, held := 0, 0, 0
 		for {
 			select {
 			case <-ctx.Done():
@@ -86,10 +102,20 @@ func TestRecorderWithRealFFmpeg(t *testing.T) {
 				v++
 				media.PutFrame(jpegs[v%len(jpegs)])
 			case <-audio.C:
-				if a < len(packets) {
+				if quiet.Load() {
+					if late {
+						held++
+					}
+					continue
+				}
+				for ; held >= 0 && a < len(packets); held-- {
 					media.Audio(packets[a])
 					a++
+					if held%8 == 0 {
+						time.Sleep(time.Millisecond) // the recorder's queue is short
+					}
 				}
+				held = 0
 			}
 		}
 	}()
@@ -99,7 +125,23 @@ func TestRecorderWithRealFFmpeg(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	time.Sleep(2500 * time.Millisecond)
+	started := time.Now()
+	time.Sleep(time.Second)
+	if gap > 0 {
+		quiet.Store(true)
+		before := rec.status().Frames
+		time.Sleep(gap)
+		quiet.Store(false)
+		// 25 frames a second, less those of the time until silence starts and
+		// a second to spare.
+		during, want := rec.status().Frames-before, int(25*(gap-audioGap-time.Second).Seconds())
+		t.Logf("%d frames in the gap of %v", during, gap)
+		if during < want {
+			t.Errorf("%d frames in the gap of %v, want %d", during, gap, want)
+		}
+	}
+	time.Sleep(1500 * time.Millisecond)
+	length := time.Since(started)
 	if _, err := rec.Stop(); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
@@ -112,5 +154,19 @@ func TestRecorderWithRealFFmpeg(t *testing.T) {
 		if !strings.Contains(string(info), want) {
 			t.Fatalf("recording lacks %q:\n%s", want, info)
 		}
+	}
+	if out, err := exec.Command("ffmpeg", "-v", "error", "-xerror", "-i", path, "-f", "null", "-").CombinedOutput(); err != nil {
+		t.Fatalf("the recording does not play: %v\n%s", err, out)
+	}
+	// There is as much sound as time has passed, or players that go by the
+	// amount of sound play the rest too early or too late.
+	pcm, err := exec.Command("ffmpeg", "-v", "error", "-i", path, "-map", "0:a", "-ac", "1", "-ar", "16000", "-f", "s16le", "-").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sound := time.Duration(len(pcm)/2) * time.Second / 16000
+	t.Logf("%v of sound in %v", sound, length)
+	if off := sound - length; off.Abs() > 350*time.Millisecond {
+		t.Errorf("the sound is off by %v", off)
 	}
 }

@@ -405,7 +405,7 @@ func (a *application) Health(ctx context.Context) (map[string]any, error) {
 	}
 	out["battery_history"] = a.battery.since(time.Now().Add(-24 * time.Hour))
 	out["odometry_feedback"] = a.sensors.tracker.OdometryValid()
-	out["events_today"] = a.events.Counts(time.Now().Truncate(24 * time.Hour))
+	out["events_today"] = a.events.Counts(startOfDay(time.Now()))
 	return out, nil
 }
 
@@ -431,8 +431,12 @@ func (a *application) watchPower(ctx context.Context) {
 				state = 2
 			}
 			batteryMu.Lock()
-			batteryPercent, batteryChargeState, batteryAt = pct, state, time.Now()
+			batteryPercent, batteryAt = pct, time.Now()
+			setChargeState(state, batteryAt)
 			batteryMu.Unlock()
+		}
+		if ctx.Err() == nil {
+			a.batterySSHFails.Store(err != nil)
 		}
 		select {
 		case <-ctx.Done():

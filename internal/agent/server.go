@@ -38,6 +38,9 @@ type API struct {
 	// Auto-dock on low battery (settings persist in the app).
 	AutoDock    func() any
 	SetAutoDock func(enabled bool, threshold int) (any, error)
+	// WebDrive, when set, handles drive commands from the paired web app
+	// instead of Drive: a person is steering there.
+	WebDrive func(control.Motion, time.Duration) error
 	// Extra registers more endpoints on the same authenticated mux.
 	Extra func(*http.ServeMux)
 }
@@ -49,6 +52,14 @@ func ReadJSON(w http.ResponseWriter, r *http.Request, out any) bool {
 	return readJSON(w, r, out)
 }
 func Fail(w http.ResponseWriter, status int, err error) { fail(w, status, err) }
+
+type webSessionKey struct{}
+
+// FromWebSession reports whether a request context belongs to the paired web
+// app (its session cookie) rather than to a caller with the API token.
+func FromWebSession(ctx context.Context) bool {
+	return ctx.Value(webSessionKey{}) != nil
+}
 
 func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -69,6 +80,9 @@ func (a *API) Handler() http.Handler {
 			return
 		}
 		drive := a.Drive
+		if a.WebDrive != nil && FromWebSession(r.Context()) {
+			drive = a.WebDrive
+		}
 		if drive == nil {
 			drive = func(m control.Motion, ttl time.Duration) error { return a.Control.Drive(m, ttl, time.Now()) }
 		}
@@ -253,8 +267,15 @@ func (a *API) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST /v1/shutdown", func(w http.ResponseWriter, r *http.Request) {
 		a.Control.Stop()
+		// Shutdown may close this connection at once, so the whole reply goes
+		// out first. Its length is set because a chunked reply would only end
+		// after this handler returns.
+		body := []byte("{\"accepted\":true}\n")
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		_, _ = w.Write(body)
+		_ = http.NewResponseController(w).Flush()
 		a.Shutdown()
-		writeJSON(w, 200, map[string]bool{"accepted": true})
 	})
 	if a.Extra != nil {
 		a.Extra(mux)
@@ -278,7 +299,7 @@ func (a *API) Handler() http.Handler {
 				fail(w, 403, fmt.Errorf("shutdown is not available from the web app"))
 				return
 			}
-			mux.ServeHTTP(w, r)
+			mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), webSessionKey{}, true)))
 			return
 		}
 		// No browser-origin access, query-string tokens, or unauthenticated local calls.

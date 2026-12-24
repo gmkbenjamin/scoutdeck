@@ -71,3 +71,12 @@ func TestRenderQRImageFillsCanvas(t *testing.T) {
 		t.Fatalf("QR modules missing from bottom-right quadrant (%dx%d)", b.Dx(), b.Dy())
 	}
 }
+
+func TestStartOfDayIsLocalMidnight(t *testing.T) {
+	for _, hours := range []int{8, -8, 0} {
+		zone := time.FixedZone("", hours*3600)
+		if got := startOfDay(time.Date(2026, 12, 23, 7, 30, 0, 0, zone)); !got.Equal(time.Date(2026, 12, 23, 0, 0, 0, 0, zone)) {
+			t.Errorf("UTC%+d: %v", hours, got)
+		}
+	}
+}

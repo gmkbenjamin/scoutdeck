@@ -114,28 +114,36 @@ actor Robot {
     }
 
     private var goalActive = false
+    private var goalID = 0
+    /// Counts the stops heard while a request was waiting or running. A request
+    /// may start a movement only if no stop was heard after it was spoken.
+    private(set) var stopCount = 0
+    private var requestStops = 0
     var moving: Bool { goalActive || (motion.map { !$0.isCancelled } ?? false) }
 
     /// Runs a closed-loop move or turn in the Mac app (/v1/move, /v1/turn),
     /// which stops on its own at the target, at an obstacle, or on /v1/stop.
     func goal(_ path: String, _ json: [String: Any]) async throws -> [String: Any] {
+        try checkNotStopped()
         if dryRun {
             Event.emit("dry-run", "POST \(path) \(json)")
             return ["completed": true, "achieved": json["distance_m"] ?? json["strafe_m"] ?? ((json["degrees"] as? Double ?? 0) * .pi / 180)]
         }
         goalActive = true
+        goalID += 1
         defer { goalActive = false }
         return try await api.call("POST", path, json: json, timeout: 165)
     }
 
     /// API calls that change the robot (docking, lights); skipped in dry runs.
     @discardableResult
-    func act(_ path: String, _ json: [String: Any]) async throws -> [String: Any] {
+    func act(_ path: String, _ json: [String: Any], timeout: TimeInterval = 30) async throws -> [String: Any] {
+        if path == "v1/dock" || path.hasSuffix("/run") { try checkNotStopped() }
         if dryRun {
             Event.emit("dry-run", "POST \(path) \(json)")
             return [:]
         }
-        return try await api.call("POST", path, json: json)
+        return try await api.call("POST", path, json: json, timeout: timeout)
     }
 
     func stop() async {
@@ -144,6 +152,28 @@ actor Robot {
         if dryRun { return }
         // Cancels a running move, turn or patrol in the Mac app as well.
         _ = try? await api.call("POST", "v1/stop")
+    }
+
+    /// Marks the start of a request that was spoken when `stopCount` was `stops`.
+    func begin(stops: Int) { requestStops = stops }
+
+    private func checkNotStopped() throws {
+        if stopCount > requestStops { throw CancellationError() }
+    }
+
+    /// A stop heard while requests are waiting or running: none of them may
+    /// start another movement, and a running move or turn ends now. With
+    /// `always` false the app is told only if a move or turn is running.
+    func interrupt(always: Bool) async {
+        stopCount += 1
+        guard always || moving else { return }
+        let running = goalID
+        await stop()
+        // The stop can reach the app just before the move it is meant for.
+        for _ in 0..<4 where goalActive && goalID == running {
+            try? await Task.sleep(for: .milliseconds(300))
+            if goalActive && goalID == running { await stop() }
+        }
     }
 
     func say(_ text: String) async {
@@ -164,7 +194,7 @@ func friendly(_ error: Error) -> String {
         if e.status == 503 { return "The robot isn't connected." }
         return e.message
     }
-    if error is CancellationError { return "Stopped." }
+    if error is CancellationError || (error as? URLError)?.code == .cancelled { return "Stopped." }
     return "\(error)"
 }
 
@@ -327,7 +357,8 @@ struct StatusTool: Tool {
             var ahead = "Nothing within 2 meters ahead."
             if let d = sensors["obstacle_m"] as? Double { ahead = "Something is \(spokenDistance(d)) ahead." }
             let guardArmed = (s["guard"] as? [String: Any])?["armed"] as? Bool ?? false
-            return "Battery \(pct >= 0 ? "\(pct)%" : "unknown"), \(charging). Docking state: \(dock). \(ahead) Guard mode \(guardArmed ? "on" : "off")."
+            let recording = (s["recording"] as? [String: Any])?["active"] as? Bool ?? false
+            return "Battery \(pct >= 0 ? "\(pct)%" : "unknown"), \(charging). Docking state: \(dock). \(ahead) Guard mode \(guardArmed ? "on" : "off"). Recording is \(recording ? "on" : "off")."
         } catch {
             return friendly(error)
         }
@@ -353,7 +384,7 @@ struct PatrolTool: Tool {
             guard !names.isEmpty else { return "I don't have any patrol routes yet. Record one in the ScoutDeck app first." }
             let wanted = arguments.route.lowercased()
             let name = names.first { !wanted.isEmpty && ($0.lowercased().contains(wanted) || wanted.contains($0.lowercased())) } ?? names[0]
-            let path = "v1/routes/" + (name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name) + "/run"
+            let path = "v1/routes/" + name + "/run" // the request encodes it
             try await robot.act(path, [:])
             return "Starting my \(name) patrol."
         } catch {
@@ -398,8 +429,11 @@ struct RecordTool: Tool {
     func call(arguments: Arguments) async throws -> String {
         Event.emit("action", "record \(arguments.action)")
         do {
-            try await robot.act("v1/record/\(arguments.action)", [:])
+            // Finishing a long recording can take over a minute on a slow disk.
+            try await robot.act("v1/record/\(arguments.action)", [:], timeout: arguments.action == "stop" ? 90 : 30)
             return arguments.action == "start" ? "Recording." : "Recording saved on the Mac."
+        } catch let e as APIError where arguments.action == "stop" && e.status == 409 && e.message == "not recording" {
+            return "I'm not recording."
         } catch {
             return friendly(error)
         }
@@ -576,23 +610,120 @@ Speak as the robot in the first person ("I'm charging", "I turned left").
 - Reply with one short, friendly spoken sentence. No lists, no emoji.
 """
 
-func normalize(_ s: String) -> String {
-    s.lowercased().components(separatedBy: CharacterSet.letters.union(.decimalDigits).union(.whitespaces).inverted).joined()
-        .split(separator: " ").joined(separator: " ")
+/// Writes spoken fractions as decimals: "½" and "1/2" become 0.5, "1 1/2" becomes 1.5.
+/// Other uses of a slash (24/7, 11/20) stay as they are.
+func decimalFractions(_ s: String) -> String {
+    let values = ["½": 0.5, "¼": 0.25, "¾": 0.75, "1/2": 0.5, "1/4": 0.25, "3/4": 0.75]
+    let fraction = #/(?:([0-9]{1,6})(?: +| *(?=[½¼¾])))?(½|¼|¾|1/2|1/4|3/4)/#
+    var out = "", rest = s[...]
+    while let m = rest.firstMatch(of: fraction) {
+        let before = s[..<m.range.lowerBound].last, after = s[m.range.upperBound...].prefix(2)
+        out += rest[..<m.range.lowerBound]
+        let joinedBefore = before.map { $0.isNumber || "/.".contains($0) } ?? false
+        let joinedAfter = after.first.map { $0.isNumber || $0 == "/" || ($0 == "." && after.last!.isNumber) } ?? false
+        if joinedBefore || joinedAfter {
+            out += m.output.0
+        } else {
+            let value = (m.output.1.flatMap { Double($0) } ?? 0) + values[String(m.output.2)]!
+            out += (before?.isLetter == true ? " " : "") + "\(value)" + (after.first?.isLetter == true ? " " : "")
+        }
+        rest = rest[m.range.upperBound...]
+    }
+    return out + rest
 }
 
-/// Returns the command after the wake word, "" if only the wake word was heard, or nil.
+func normalize(_ s: String) -> String {
+    let kept = CharacterSet.letters.union(.decimalDigits).union(.whitespaces)
+    let chars = Array(decimalFractions(s).lowercased().unicodeScalars)
+    var out = String.UnicodeScalarView()
+    for (i, c) in chars.enumerated() {
+        // A point stays only as a decimal point: "0.5", ".5".
+        let decimalPoint = c == "." && i + 1 < chars.count && CharacterSet.decimalDigits.contains(chars[i + 1])
+            && !(i > 0 && CharacterSet.letters.contains(chars[i - 1]))
+        if kept.contains(c) || decimalPoint { out.append(c) }
+    }
+    return String(out).split(separator: " ").joined(separator: " ")
+}
+
+/// Returns what was said after the wake word, with its punctuation, "" if only
+/// the wake word was heard, or nil.
 func command(after text: String) -> String? {
-    let words = normalize(text).split(separator: " ").map(String.init)
+    let tokens = decimalFractions(text).split(separator: " ").filter { !normalize(String($0)).isEmpty }
     for wake in ["scout", "scott", "scouts"] {
-        if let i = words.firstIndex(of: wake) {
-            return words[(i + 1)...].joined(separator: " ")
+        if let i = tokens.firstIndex(where: { normalize(String($0)) == wake }) {
+            return tokens[(i + 1)...].joined(separator: " ")
         }
     }
     return nil
 }
 
 // MARK: - Fast path for common commands
+
+let commandLead = "^(?:(?:no|hey|so|ok|okay|and|um|uh|well|now|please|scout) )*"
+let commandTail = "(?: (?:now|right now|yet|today|tonight|anymore|again|already|please|scout|okay|thanks|thank you|at the moment))*$"
+
+/// Questions that name an action: "are you recording?", "is guard mode on?".
+let questionForms = [
+    "are you (?:still |already |currently |now )?(?:recording|on patrol|in guard mode|(?:fully |completely )?charged|(?:in|on|at) (?:the|your) (?:dock|charger))(?: (?:me|us|this|that|it|everything|video|audio|sound))?",
+    "is (?:it|the robot|the camera|your camera) (?:still |already |currently |now )?recording(?: (?:me|us|this|that|it))?",
+    "is (?:the |your )?guard(?: mode)? (?:still |already |currently |now )?(?:on|off|active|activated|armed|enabled|running)",
+    "how much (?:battery )?charge(?: (?:do you(?: still)? have|have you(?: still)? got|you(?: still)? have|is|there|left|remaining))*",
+    "how charged are you|are you charged(?: up)?",
+    "(?:what is|whats) (?:your|the) (?:battery |current )?charge(?: (?:level|state|status|percentage))?",
+    "(?:where is|wheres) (?:your|the) (?:charging )?(?:dock|charger)",
+]
+
+/// What "don't", "never" or "I don't want you to" can refuse: "don't record", "don't go home".
+let refusedForms = [
+    "(?:start )?(?:record|recording|film)(?: (?:me|us|this|that|it|him|her|them|anything|video|audio|sound|(?:the|my|our) (?!route)\\w+))?",
+    "stop (?:the |your |this )?(?:recording|guard|guard mode)",
+    "(?:go|move|drive|come) (?:forward|forwards|ahead|backward|backwards)|go back|back up|go home",
+    "turn (?:to the )?(?:left|right)|turn around|look (?:to the )?(?:left|right)|(?:spin|go|turn|drive) in (?:a )?circles?",
+    "(?:start |go on |go on a |start a |start the )?patrol|do the rounds|check the house",
+    "(?:start |arm |disarm |enable )?(?:the )?guard(?: mode)?|guard the house|keep watch|watch the house",
+    "dock|charge|recharge|charge yourself|go charge|go and charge|start charge|go (?:back )?to (?:the|your) (?:dock|charger)",
+]
+
+/// True for a few questions about what the robot is doing. Only a phrase that is
+/// nothing but the question counts: "are you recording? If not, start" acts.
+func isQuestion(_ phrase: String) -> Bool {
+    phrase.range(of: "\(commandLead)(?:\(questionForms.joined(separator: "|")))\(commandTail)", options: .regularExpression) != nil
+}
+
+/// True for a phrase that does nothing but refuse an action: "don't record".
+/// "Don't turn right, turn left" and "why don't you go home" act.
+func isRefusal(_ phrase: String) -> Bool {
+    let not = "(?:dont|do not|never|i dont want you to|i do not want you to|you dont (?:need|have) to)"
+    return phrase.range(of: "\(commandLead)\(not) (?:\(refusedForms.joined(separator: "|")))\(commandTail)", options: .regularExpression) != nil
+}
+
+/// "Can you please stop filming me now", "start guarding the house": nothing but this one command.
+let filmingOrGuarding = "\(commandLead)(?:(?:can|could|will|would) you |you can |i want you to )?(?:please )?(?:start|stop|end) (?:the |your |this |that )?"
+    + "(?:filming|guarding)(?: (?:me|us|this|that|it|him|her|them|(?:the|my|our) (?!route)\\w+))?\(commandTail)"
+
+/// True if the spoken text pauses right after `words`: "don't! Go back" is a refusal and a new command.
+func pauses(after words: String, in text: String) -> Bool {
+    text.range(of: "\\b(?:\(words))\\s*[.!?,;:…–—-]", options: [.regularExpression, .caseInsensitive]) != nil
+}
+
+/// What a short stop phrase ends besides movement: "stop the recording",
+/// "stop guarding". Nil for a plain stop, a negation or a question.
+func stoppedObject(_ words: [String]) -> String? {
+    let not: Set = ["dont", "not", "never", "cant", "wont", "didnt", "keep", "and", "then", "route"]
+    let questions: Set = ["did", "does", "do", "is", "are", "was", "has", "have", "will", "can", "could", "when", "why", "how", "what"]
+    guard not.isDisjoint(with: words), let first = words.first, !questions.contains(first),
+          let stop = words.lastIndex(where: { ["stop", "halt", "freeze"].contains($0) }) else { return nil }
+    let object = words[(stop + 1)...].first { !["the", "this", "that", "your", "my"].contains($0) }
+    return object.flatMap { ["record", "recording", "film", "filming", "guard", "guarding"].contains($0) ? $0 : nil }
+}
+
+/// The model's input for a phrase the fast path did not handle. A question about
+/// what the robot is doing comes with its real state, because the model often
+/// answers without calling status.
+func modelPrompt(_ request: String, robot: Robot) async -> String {
+    guard isQuestion(normalize(request)), let status = try? await StatusTool(robot: robot).call(arguments: .init()) else { return request }
+    return "\(request)\n(This is a question, not a command. Your state right now: \(status))"
+}
 
 /// Handles everyday commands directly: faster than the model and never
 /// "pretends" to act. Returns the spoken reply, or nil to ask the model.
@@ -620,7 +751,20 @@ func quickCommand(_ text: String, robot: Robot) async -> String? {
     }
     if words.count <= 3 && (has("stop") || has("halt") || has("freeze")) {
         _ = try? await StopTool(robot: robot).call(arguments: .init())
-        return "Stopping."
+        // "Stop! Guard mode." does not ask to end guard mode. The last stop counts: "stop, stop recording".
+        let stop = "stop|halt|freeze"
+        let separate = pauses(after: "(?:\(stop))(?!.*\\b(?:\(stop))\\b)(?: this| that)?", in: text)
+        switch separate ? nil : stoppedObject(words) {
+        case "record", "recording", "film", "filming": return try? await RecordTool(robot: robot).call(arguments: .init(action: "stop"))
+        case "guard", "guarding": return try? await GuardTool(robot: robot).call(arguments: .init(state: "off"))
+        default: return "Stopping."
+        }
+    }
+    if isQuestion(phrase) { return nil }
+    if isRefusal(phrase), !pauses(after: "don['’]?t|do not|never|you to|(?:need|have) to", in: text) {
+        if has("stop") || has("disarm") { return "Okay, I won't." }
+        let ending = has("record") || has("recording") || has("film") ? "stop recording" : has("guard") || has("watch") ? "stop guarding" : "stop"
+        return "Okay, I won't. If I'm already doing it, say \(ending)."
     }
     if phrase.contains("circle") || phrase.contains("all the way around") || phrase.contains("full turn") || phrase.contains("360") {
         return try? await TurnTool(robot: robot).call(arguments: .init(direction: has("right") ? "right" : "left", degrees: 360))
@@ -633,9 +777,11 @@ func quickCommand(_ text: String, robot: Robot) async -> String? {
     }
     if has("turn") || has("rotate") || has("spin") {
         guard has("left") || has("right") else { return nil }
-        var degrees = Int(amount() ?? 90)
+        var degrees = amount() ?? 90
         if small && amount() == nil { degrees = 30 }
-        return try? await TurnTool(robot: robot).call(arguments: .init(direction: has("left") ? "left" : "right", degrees: min(360, max(5, degrees))))
+        // "Turn left 1/4 turn", "1.5 turns": parts of a full turn.
+        if let part = amount(), !has("degree"), !has("degrees"), part < 1 || has("turns") { degrees = part * 360 }
+        return try? await TurnTool(robot: robot).call(arguments: .init(direction: has("left") ? "left" : "right", degrees: Int(min(360, max(5, degrees)))))
     }
     let go = has("go") || has("move") || has("drive") || has("come") || has("back") || has("forward")
     if go && (has("forward") || has("ahead") || has("forwards")) && !has("left") && !has("right") {
@@ -661,7 +807,93 @@ func quickCommand(_ text: String, robot: Robot) async -> String? {
         if has("dimmer") || has("off") || has("down") { return try? await LightTool(robot: robot).call(arguments: .init(setting: "dimmer")) }
         if has("auto") || has("automatic") { return try? await LightTool(robot: robot).call(arguments: .init(setting: "automatic")) }
     }
+    // Everything that asks for more than this goes to the model: "stop filming and start guarding".
+    if phrase.range(of: filmingOrGuarding, options: .regularExpression) != nil {
+        if has("filming") { return try? await RecordTool(robot: robot).call(arguments: .init(action: has("start") ? "start" : "stop")) }
+        return try? await GuardTool(robot: robot).call(arguments: .init(state: has("start") ? "on" : "off"))
+    }
     return nil
+}
+
+// MARK: - Conversation
+
+/// A request on its way from the recognizer to the worker.
+enum Heard {
+    case wake
+    case request(String, stops: Int)
+}
+
+/// The requests that wait or run, and since when there are none.
+final class Workload: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = 0
+    private var idleSince = Date.distantPast
+
+    func add() { lock.withLock { pending += 1 } }
+    func done() { lock.withLock { pending -= 1; idleSince = Date() } }
+    var busy: Bool { lock.withLock { pending > 0 } }
+    /// True while a request spoken without the wake word may follow a wake word heard at `woken`.
+    func listens(since woken: Date) -> Bool {
+        lock.withLock { pending > 0 || Date() < max(woken, idleSince).addingTimeInterval(8) }
+    }
+}
+
+/// True for a phrase that asks to stop: not "don't stop", and not one about a recording, guard mode or a route.
+func asksToStop(_ words: [String]) -> Bool {
+    guard Set(["record", "recording", "film", "filming", "guard", "guarding", "route"]).isDisjoint(with: words) else { return false }
+    return words.indices.contains { i in
+        ["stop", "halt", "freeze"].contains(words[i]) && !(i > 0 && ["dont", "not", "never"].contains(words[i - 1]))
+    }
+}
+
+/// Handles the spoken requests one after another, while a second task keeps
+/// listening, so that "stop" is heard during a move.
+func converse<Phrases: AsyncSequence & Sendable>(_ phrases: Phrases, robot: Robot, handle: (String) async -> Void) async throws where Phrases.Element == String {
+    let (heard, queue) = AsyncStream<Heard>.makeStream()
+    let work = Workload()
+    let reader = Task {
+        defer { queue.finish() }
+        var woken: Date?
+        for try await phrase in phrases {
+            let text = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            let words = normalize(text).split(separator: " ").map(String.init)
+            let after = command(after: text)
+            var request = after
+            if after == nil, let since = woken, work.listens(since: since) { request = text }
+            if work.busy, asksToStop(words) {
+                // "Stop" always works while the robot is moving, without the wake word.
+                let onlyStop = Set(["stop", "halt", "freeze", "please", "now", "no", "wait"]).isSuperset(of: words)
+                let moving = await robot.moving
+                if request != nil || moving {
+                    Event.emit("action", "stop")
+                    await robot.interrupt(always: true)
+                } else if onlyStop {
+                    await robot.interrupt(always: false)
+                }
+            }
+            guard let request else { continue }
+            if request.isEmpty {
+                woken = Date()
+                queue.yield(.wake)
+                continue
+            }
+            woken = nil
+            work.add()
+            queue.yield(.request(request, stops: await robot.stopCount))
+        }
+    }
+    for await item in heard {
+        switch item {
+        case .wake:
+            Event.emit("wake")
+        case .request(let text, let stops):
+            await robot.begin(stops: stops)
+            await handle(text)
+            work.done()
+        }
+    }
+    try await reader.value
 }
 
 @main
@@ -695,7 +927,7 @@ struct ScoutDeckVoice {
             if let quick = await quickCommand(text, robot: robot) {
                 reply = quick
             } else {
-                reply = try await session.respond(to: text).content
+                reply = try await session.respond(to: await modelPrompt(text, robot: robot)).content
             }
             Event.emit("reply", reply)
             if !dryRun { await robot.say(reply) }
@@ -730,50 +962,30 @@ struct ScoutDeckVoice {
 
         var session = LanguageModelSession(tools: tools, instructions: instructions)
         session.prewarm()
-        var awaitingUntil = Date.distantPast
         Event.emit("listening")
 
-        for try await result in transcriber.results {
-            let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty, !feed.muted else { continue }
-            let normalized = normalize(text)
-            // "Stop" always works while the robot is moving, without the wake word.
-            if await robot.moving, normalized.split(separator: " ").contains("stop") {
-                await robot.stop()
-                Event.emit("action", "stop")
-                continue
-            }
-            var request: String?
-            if let after = command(after: text) {
-                if after.isEmpty {
-                    awaitingUntil = Date().addingTimeInterval(8)
-                    Event.emit("wake")
-                    continue
-                }
-                request = after
-            } else if Date() < awaitingUntil {
-                request = normalized
-            }
-            guard let request else { continue }
-            awaitingUntil = .distantPast
+        try await converse(transcriber.results.map { String($0.text.characters) }, robot: robot) { spoken in
+            let request = normalize(spoken)
             Event.emit("heard", request)
             Event.emit("thinking")
             var reply: String
+            var prompt = request
             do {
-                if let quick = await quickCommand(request, robot: robot) {
+                if let quick = await quickCommand(spoken, robot: robot) {
                     reply = quick
                 } else {
-                    reply = try await session.respond(to: request).content
+                    prompt = await modelPrompt(request, robot: robot)
+                    reply = try await session.respond(to: prompt).content
                 }
             } catch LanguageModelSession.GenerationError.exceededContextWindowSize {
                 session = LanguageModelSession(tools: tools, instructions: instructions)
-                reply = (try? await session.respond(to: request).content) ?? "Sorry, could you say that again?"
+                reply = (try? await session.respond(to: prompt).content) ?? "Sorry, could you say that again?"
             } catch {
                 Event.emit("error", "model: \(error)")
                 reply = "Sorry, I couldn't do that."
             }
             reply = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-            if reply.isEmpty { continue }
+            if reply.isEmpty { return }
             feed.muted = true
             await robot.say(reply)
             try? await Task.sleep(for: .milliseconds(Int(Double(reply.count) * 65) + 800))

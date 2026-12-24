@@ -46,6 +46,7 @@ kbd {
   font-size: clamp(15px, 2.4vmin, 22px); pointer-events: none;
 }
 .app[data-video="live"] .stage-msg { display: none; }
+.stage:has(.range:not([hidden])) .stage-msg { transform: translateY(-48px); } /* clear of the range reading */
 .app[data-video="stale"] #video { filter: brightness(.35); }
 .crosshair { position: absolute; left: 50%; top: 50%; width: 64px; height: 64px; transform: translate(-50%, -50%); pointer-events: none; opacity: .45; }
 .crosshair::before, .crosshair::after { content: ""; position: absolute; background: #fff; }
@@ -327,6 +328,7 @@ html.mouse .btn:hover { border-color: rgba(79,209,255,.5); }
 .tab-head h3 { margin-right: auto; }
 .small-btn { height: 34px; padding: 0 12px; font-size: .9em; display: inline-grid; place-items: center; text-decoration: none; }
 .setting-row.inline { gap: 8px; }
+#routeRecName, #routeUnsavedName { overflow-wrap: anywhere; }
 .setting input[type=text] { flex: 1; height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line); background: #0b0e13; color: var(--text); font: inherit; -webkit-user-select: text; user-select: text; }
 .rec-dot { color: var(--bad); }
 .btn-row { display: flex; gap: 8px; flex-wrap: wrap; } .btn-row .btn { flex: 1; padding: 0 14px; }

@@ -38,6 +38,9 @@ type Hooks struct {
 	Start    func(context.Context) error
 	Cancel   func(context.Context) error
 	Probe    func(context.Context) (Power, error)
+	// Docked is told when charging is verified, while the operation still
+	// owns movement, so the robot is certainly on the dock. Optional.
+	Docked func()
 }
 
 type Manager struct {
@@ -305,6 +308,9 @@ func (m *Manager) run(ctx context.Context, done chan struct{}, approaching bool)
 				m.mu.Lock()
 				m.op.ChargingVerified = true
 				m.mu.Unlock()
+				if m.hooks.Docked != nil {
+					m.hooks.Docked()
+				}
 				state = "charging"
 				detail = ""
 				return

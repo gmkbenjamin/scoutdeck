@@ -218,3 +218,29 @@ func TestWebSessionCookie(t *testing.T) {
 		t.Fatalf("scheme downgrade accepted: %d", w.Code)
 	}
 }
+
+func TestWebDriveOnlyForSessionRequests(t *testing.T) {
+	a := testAPI()
+	var token, web int
+	a.Drive = func(control.Motion, time.Duration) error { token++; return nil }
+	drive := func(session bool) int {
+		r := httptest.NewRequest("POST", "/v1/drive", strings.NewReader(`{"linear_y":0.1}`))
+		r.Header.Set("Content-Type", "application/json")
+		if session {
+			r.AddCookie(&http.Cookie{Name: SessionCookie, Value: SessionValue(a.Token)})
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+		} else {
+			r.Header.Set("Authorization", "Bearer "+a.Token)
+		}
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, r)
+		return w.Code
+	}
+	if drive(true) != 200 || token != 1 {
+		t.Fatal("session drive without WebDrive", token)
+	}
+	a.WebDrive = func(control.Motion, time.Duration) error { web++; return nil }
+	if drive(true) != 200 || drive(false) != 200 || token != 2 || web != 1 {
+		t.Fatal("wrong handler", token, web)
+	}
+}

@@ -5,8 +5,8 @@ The ScoutDeck app serves this API, and the web app, on `127.0.0.1:8765` by defau
 
 ```sh
 python3 scripts/build.py --out dist           # builds dist/scoutdeck, dist/scoutdeckctl (+ scoutdeck-voice on Apple Silicon)
-./dist/scoutdeck -host 192.168.1.97           # window + API + web app
-./dist/scoutdeck -host 192.168.1.97 -headless # API only
+./dist/scoutdeck -host 192.0.2.10             # window + API + web app
+./dist/scoutdeck -host 192.0.2.10 -headless   # API only
 ```
 
 `-ssh` (default `root@<host>`) enables speaker playback, live power checks and
@@ -53,27 +53,28 @@ and `/v1/events` (with its snapshots) still answer.
 | POST | `/v1/shutdown` | Stop and close the controller |
 | POST | `/v1/move` | JSON `{"distance_m":0.5}` (forward +, back −) or `{"strafe_m":-0.2}` (left +), optional `"speed"`; at most 3 m. Blocks until done and returns `{"completed","achieved","stopped_by","feedback"}` |
 | POST | `/v1/turn` | JSON `{"degrees":90}` (left +, right −; at most 720), optional `"rate"` in rad/s; gyro closed loop, blocks until done |
-| GET | `/v1/pose` | Dead-reckoned pose since the dock (`x`, `y` metres, `yaw` radians) and a breadcrumb trail |
-| POST | `/v1/pose/reset` | Make the current position the map origin |
+| GET | `/v1/pose` | Dead-reckoned pose since the map origin (the dock when `sensors.map_origin` in `/v1/status` is `"dock"`, otherwise where tracking started or was reset): `x`, `y` metres, `yaw` radians, and a breadcrumb trail |
+| POST | `/v1/pose/reset` | Make the current position the map origin. Safe at any time: a running move, patrol or route recording is not affected, and assisted docking still finds the dock |
 | GET/POST | `/v1/obstacle-guard` | `{"manual":true}`: also limit manual driving near obstacles (moves, patrols and agents are always limited) |
-| GET/POST | `/v1/guard` | Guard mode `{"armed":true,"sensitivity":3,"objects":true,"notify":true,"cooldown":30}` |
+| GET/POST | `/v1/guard` | Guard mode `{"armed":true,"sensitivity":3,"objects":true,"notify":true,"cooldown":30}`: `sensitivity` 1 (least) to 5 (most), `cooldown` 5 to 600 seconds between alerts of one kind; 0 or less means the default (3 and 30), and other values outside the range are set to the nearest limit. The answer shows the values in use |
 | GET | `/v1/events?limit=50&since=RFC3339` | Event timeline, newest first: motion, person, cat, dog, patrol, dock, info |
 | GET | `/v1/events/{id}.jpg` | Snapshot stored with an event |
 | DELETE | `/v1/events` | Delete every event and snapshot |
-| POST | `/v1/record/start`, `/v1/record/stop` | Record camera and microphone to an MP4 on the computer running ScoutDeck (`~/Movies/ScoutDeck` for `ScoutDeck.app`, otherwise the working directory; at most 30 minutes) |
+| POST | `/v1/record/start`, `/v1/record/stop` | Record camera and microphone to an MP4 on the computer running ScoutDeck (`~/Movies/ScoutDeck` for `ScoutDeck.app`, otherwise the working directory; at most 30 minutes). If the microphone drops out for more than 3 seconds, silence is recorded until it returns. Sound that is only late is kept, except where silence has already taken its place, so picture and sound stay in step. If a recording ends by itself, for example because the disk is full, `recording.error` in `/v1/status` says why, and the next `record/stop` returns its result once: the same error, or the file if it is complete. A new `record/start` clears both. Stopping a long recording can take over a minute on a slow disk |
 | GET | `/v1/robot-recordings` | Clips and snapshots stored on the robot by its firmware |
 | GET/DELETE | `/v1/robot-recordings/{id}` | Download (over SSH) or delete one |
 | GET/POST | `/v1/camera` | Video settings; POST `{"name":"image_night_mode","value":1}` (night vision 0 off, 1 on, 2 auto; brightness, WDR, compression) |
-| GET | `/v1/routes` | Saved patrol routes and any route being recorded |
-| POST | `/v1/routes/record` | `{"name":"Downstairs"}` starts recording a route from manual driving |
-| POST | `/v1/routes/record/stop` | Saves it (`{"discard":true}` drops it) |
+| GET | `/v1/routes` | Saved patrol routes and any route being recorded. `recording.unsaved` (also `route_recording.unsaved` in `/v1/status`) names a recording that could not be saved |
+| POST | `/v1/routes/record` | `{"name":"Downstairs"}` starts recording a route from manual driving. The answer has a `note` if 50 routes, the most there can be, are saved already: delete one before saving a new name |
+| POST | `/v1/routes/record/stop` | Saves it (`{"discard":true}` drops it). If saving fails, the route is kept until the app quits: call this again to retry, or with `discard` to drop it and keep the saved route of that name, if there is one. A recording under way always comes first |
 | POST | `/v1/routes/{name}/run` | Starts a patrol (HTTP 202); `/v1/stop` cancels it |
 | POST/DELETE | `/v1/routes/{name}` | `{"every_minutes":120,"dock_after":true}` schedules it; DELETE removes it |
 | GET | `/v1/health` | Temperature, Wi-Fi signal, battery voltage and 24-hour history, storage, memory, firmware |
 | POST | `/v1/say` | `{"text":"Hello"}` speaks through the robot (macOS voice; needs SSH) |
 
 JSON requests require `Content-Type: application/json`. Unknown fields, malformed
-JSON and invalid values are rejected. Service calls run independently from
+JSON and invalid values are rejected; only the `/v1/guard` ranges are adjusted
+instead, as described above. Service calls run independently from
 movement and have a three-second deadline, including lookup and handshake.
 Concurrent service calls are rejected as busy rather than queued. Audio requests
 are bounded and cancel when their HTTP connection closes.
@@ -92,7 +93,15 @@ The status velocity is the most recent transport submission, not odometry.
 
 Manual input takes priority and cancels the agent lease. Xbox **B**, both bumpers together,
 or keyboard **X** stop every axis. After a manual stop, release movement controls
-before moving again. Stale manual input also stops after 350 ms. Escape,
+before moving again. Driving or stopping at the computer ends a running move or
+patrol (`stopped_by` is `manual`). So does driving from a paired phone or browser,
+except in the first second of a move or patrol started there. One of those also
+ignores the first drive command, which may be a delayed one from before it began;
+the next command takes over. Drive commands with the API token do not end one.
+Switching to another window releases held keys but ends neither docking nor a
+move or patrol.
+
+Stale manual input also stops after 350 ms. Escape,
 controller Start, window close, Ctrl-C, SIGTERM and API shutdown all use the
 same cleanup path: cancel active native docking, send zero velocity, wait for the transport write, then close
 the publisher. No software command can guarantee a stop after a network failure;
@@ -153,7 +162,10 @@ assistant can look, move, turn, speak, listen, dock, patrol and arm guard mode. 
 ```
 
 It uses the same token and limits as every other agent; a person at the computer or a
-phone always has priority.
+phone always has priority: driving there ends a running move or patrol with
+`stopped_by` `manual`, while drive commands with the API token do not.
+A stop sent while an earlier call is still running acts at once and cancels waiting
+moves, turns, patrols and docking; calls sent together in one batch run in order.
 
 JSON responses go to stdout, JSON errors to stderr, and failures exit nonzero.
 Media output requires `-out`; existing files are never overwritten. `drive`
@@ -169,13 +181,19 @@ Scout's firmware finds the charging station's QR marker, aligns, turns and
 **reverses into the contacts**. Place it near the station with a clear approach.
 The app uses this native sequence rather than estimating a reverse distance.
 
-**Assisted docking.** When the map origin is the dock (the app connected while
-the robot was charging, or after a verified docking), the app first drives to a
+**Assisted docking.** When the app knows where the dock is (it connected while
+the robot was charging, or after a verified docking), it first drives to a
 point 0.6 m in front of the dock facing it, using the gyro and wheel odometry,
 so the QR marker is in view; then it starts the firmware sequence. The approach
 stops for obstacles (then turns to face the dock and hands over) and yields to
 manual input like any other move. If the firmware gives up or times out, and
 nobody drove or pressed Stop during the attempt, the app starts one more search.
+`/v1/pose/reset` does not change where the app looks for the dock, except on the
+charger: there it corrects a known dock position that has drifted. If the last
+battery report does not yet show the robot back on the charger, the correction
+comes with the next one that does, at the latest with the first charging report
+2 s or more after the robot stopped. `sensors.map_origin` then says `"dock"`
+only if the new origin is the dock.
 
 While the firmware docks, the app lets go of the wheel-odometry topic: it is
 zeroed when its first subscriber connects and the firmware's alignment depends

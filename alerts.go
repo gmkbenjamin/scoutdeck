@@ -27,7 +27,11 @@ type guard struct {
 	box      *events.Box          // latest motion box, for the HUD
 	boxAt    time.Time
 	frac     float64
-	objSub   *goroslib.Subscriber
+
+	// subMu guards objSub. Closing it waits for onObject, which needs mu, so
+	// neither onObject nor anything it calls may take subMu.
+	subMu  sync.Mutex
+	objSub *goroslib.Subscriber
 }
 
 func (a *application) guardSettings() GuardSettings {
@@ -63,8 +67,8 @@ func (a *application) setGuard(g GuardSettings) error {
 // syncObjectDetector subscribes to the robot's people/pet detector only
 // while guard mode wants it: the robot runs the model only with a subscriber.
 func (a *application) syncObjectDetector() {
-	a.guard.mu.Lock()
-	defer a.guard.mu.Unlock()
+	a.guard.subMu.Lock()
+	defer a.guard.subMu.Unlock()
 	g := a.guardSettings()
 	want := g.Armed && g.Objects && a.ready.Load()
 	switch {
@@ -86,8 +90,8 @@ func (a *application) syncObjectDetector() {
 }
 
 func (a *application) closeObjectDetector() {
-	a.guard.mu.Lock()
-	defer a.guard.mu.Unlock()
+	a.guard.subMu.Lock()
+	defer a.guard.subMu.Unlock()
 	if a.guard.objSub != nil {
 		_ = a.guard.objSub.Close()
 		a.guard.objSub = nil
@@ -179,7 +183,7 @@ func (a *application) watchGuard(ctx context.Context) {
 			continue
 		}
 		owner := a.control.Snapshot().Owner
-		moving := owner != "stopped" && owner != "" || a.dockingActive() || a.act.snapshot(a.sensors.tracker.Pose()).Kind != ""
+		moving := owner != "stopped" && owner != "" || a.dockingActive() || a.act.snapshot(a.sensors.tracker.Travel()).Kind != ""
 		a.guard.mu.Lock()
 		a.guard.detector.Sensitivity = g.Sensitivity
 		frac, box := a.guard.detector.Feed(img, moving, time.Now())

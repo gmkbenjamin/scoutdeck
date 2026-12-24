@@ -24,6 +24,8 @@ type featureMenu struct {
 	camera   []CameraSetting
 	recs     []RobotRecording
 	health   map[string]any
+
+	routeHead int // rows above the route list in the last frame, 0 if unknown
 }
 
 func (f *featureMenu) busy() bool {
@@ -54,7 +56,12 @@ func (m *robotMenu) load(a *application, status string, fn func(ctx context.Cont
 		if err != nil {
 			m.set(err.Error(), true)
 		} else if status != "" {
-			m.set("", false)
+			// Keep a message set by fn or by a key press meanwhile.
+			m.mu.Lock()
+			if m.status == status {
+				m.status, m.bad = "", false
+			}
+			m.mu.Unlock()
 		}
 	}()
 }
@@ -109,6 +116,19 @@ func scheduleLabel(min int) string {
 	return fmt.Sprintf("every %d h", min/60)
 }
 
+// routeHead is the number of rows above the route list: Record, with Save
+// and Discard for a recording that could not be saved, or Save and Discard
+// for the one under way.
+func routeHead(recording, unsaved string) int {
+	switch {
+	case recording != "":
+		return 2
+	case unsaved != "":
+		return 3
+	}
+	return 1
+}
+
 // updateFeature handles keys on the newer menu pages.
 func (m *robotMenu) updateFeature(g *Game) {
 	a := g.app
@@ -117,11 +137,18 @@ func (m *robotMenu) updateFeature(g *Game) {
 	case menuRoutes:
 		routes := a.routes.List()
 		recName, _, _ := a.routes.recordingRoute()
-		head := 1 // "Record new route" or "Save route"
-		if recName != "" {
-			head = 2 // save, discard
-		}
+		unsaved := a.routes.unsavedRoute()
+		head := routeHead(recName, unsaved)
 		count := head + len(routes)
+		// A phone or a patrol can change these rows: keep the selected route.
+		if old := m.feature.routeHead; old != 0 && old != head {
+			if m.sel >= old {
+				m.sel += head - old
+			} else {
+				m.sel = 0
+			}
+		}
+		m.feature.routeHead, m.sel = head, min(m.sel, count-1)
 		switch {
 		case pressed(ebiten.KeyEscape):
 			back(miRoutes)
@@ -130,16 +157,26 @@ func (m *robotMenu) updateFeature(g *Game) {
 		case pressed(ebiten.KeyArrowDown):
 			m.sel, m.confirmDel = (m.sel+1)%count, ""
 		case m.sel < head && pressed(ebiten.KeyEnter, ebiten.KeyNumpadEnter):
+			m.feature.routeHead = 0 // the cases below set the selection
 			switch {
-			case recName == "":
+			case recName == "" && m.sel == 0:
 				m.page = menuRouteName
 				m.name = textField{max: 40, allow: func(r rune) bool { return motion.ValidName(string(r)) == nil || r == ' ' }}
 				m.set("", false)
-			case m.sel == 0:
+			case recName == "" && m.sel == 2:
+				_, _ = a.FinishRecording(true)
+				m.set("Discarded "+unsaved, false)
+				m.sel = 0
+			case m.sel == 0 || recName == "":
 				r, err := a.FinishRecording(false)
 				if err != nil {
 					m.set(err.Error(), true)
+					m.sel = 0
+					if r.Name != "" {
+						m.sel = 1 // Save again
+					}
 				} else {
+					m.sel = 0
 					m.set(fmt.Sprintf("Saved %s: %d steps, %.1f m, %s. Enter on it to patrol.", r.Name, len(r.Steps), r.Distance, fmtDuration(time.Duration(r.Duration*float64(time.Second)))), false)
 				}
 			default:
@@ -198,6 +235,9 @@ func (m *robotMenu) updateFeature(g *Game) {
 			}
 			m.page = menuClosed
 			a.notices.add("Recording route "+name+": drive it now, then M > Patrol routes > Save", noticeGood)
+			if note := a.routes.fullNote(name); note != "" {
+				a.notices.add(note, noticeBad)
+			}
 		default:
 			m.name.update()
 		}
@@ -409,18 +449,22 @@ func (h *hud) drawFeature(screen *ebiten.Image, g *Game, x, y, pw, ph float64) (
 	case menuRoutes:
 		routes := a.routes.List()
 		recName, steps, recFor := a.routes.recordingRoute()
-		i := 0
+		unsaved := a.routes.unsavedRoute()
+		i, shown := routeHead(recName, unsaved), 7
 		if recName == "" {
 			row("Record a new route…", "Name it, then drive the patrol by hand from the dock", "", m.sel == 0, colText)
-			i = 1
+			if unsaved != "" {
+				row("Save "+unsaved+" again", "This recording is not saved yet", "", m.sel == 1, colText)
+				row("Discard "+unsaved, "", "", m.sel == 2, colText)
+				shown = 6
+			}
 		} else {
 			row("Save route "+recName, fmt.Sprintf("%d steps recorded in %s", steps, fmtDuration(recFor)), "● REC", m.sel == 0, colBad)
 			row("Discard recording", "", "", m.sel == 1, colText)
-			i = 2
 		}
-		start := max(0, m.sel-i-5)
+		start := max(0, m.sel-i-(shown-2))
 		for j, r := range routes {
-			if j < start || j >= start+7 {
+			if j < start || j >= start+shown {
 				continue
 			}
 			dock := ""
@@ -455,7 +499,7 @@ func (h *hud) drawFeature(screen *ebiten.Image, g *Game, x, y, pw, ph float64) (
 		return "New patrol route", "Enter start recording      Esc back"
 	case menuGuard:
 		gs := a.guardSettings()
-		counts := a.events.Counts(time.Now().Truncate(24 * time.Hour))
+		counts := a.events.Counts(startOfDay(time.Now()))
 		onOffCol := func(on bool) (string, color.Color) {
 			if on {
 				return "ON", colGood

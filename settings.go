@@ -103,7 +103,7 @@ var userPattern = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
 
 func validHost(host string) error {
 	if len(host) > 253 || !hostPattern.MatchString(host) {
-		return fmt.Errorf("enter a hostname or IPv4 address, e.g. 192.168.1.97")
+		return fmt.Errorf("enter a hostname or IPv4 address, e.g. 192.0.2.10")
 	}
 	return nil
 }

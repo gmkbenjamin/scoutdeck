@@ -137,3 +137,44 @@ func TestStableSelectionAndKeyboardOnly(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+
+func TestStopHeldAndHumanNeedAFocusedPerson(t *testing.T) {
+	m, f := ready(Pad{ID: 3, Standard: true})
+	f.Keyboard.Buttons = Stop
+	if r := m.Update(f); !r.StopHeld || !r.Human {
+		t.Fatal("pressed Stop not reported", r)
+	}
+	f.Focused = false
+	f.Pads[0].Buttons = Stop
+	if r := m.Update(f); r.StopHeld || r.Human || !r.Stop {
+		t.Fatal("unfocused Stop counted as a person", r)
+	}
+	f = Frame{Focused: true, Pads: []Pad{{ID: 3, Standard: true}}}
+	m.Update(f)
+	f.Pads = nil
+	if r := m.Update(f); !r.Stop || r.StopHeld || r.Human {
+		t.Fatal("unplugged controller counted as a person", r)
+	}
+	m.Update(f)
+	f.Keyboard.Forward = true
+	if r := m.Update(f); !r.Human || r.StopHeld {
+		t.Fatal("driving not reported", r)
+	}
+}
+
+func TestSelectedMatchesTheDrivingController(t *testing.T) {
+	pads := []Pad{{ID: 0}, {ID: 1, Standard: true}, {ID: 2, Standard: true}}
+	m, _ := ready(pads[2])
+	if id, ok := m.Selected(pads); !ok || id != 2 {
+		t.Fatal("selected controller", id, ok)
+	}
+	if id, ok := m.Selected(pads[:2]); !ok || id != 1 {
+		t.Fatal("fallback controller", id, ok)
+	}
+	if _, ok := m.Selected(pads[:1]); ok {
+		t.Fatal("picked a controller without a standard layout")
+	}
+	if _, ok := (&Mapper{KeyboardOnly: true}).Selected(pads); ok {
+		t.Fatal("picked a controller in keyboard-only mode")
+	}
+}

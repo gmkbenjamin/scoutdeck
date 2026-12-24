@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -220,4 +225,224 @@ func TestMCPProtocolAndAllTools(t *testing.T) {
 			t.Fatalf("call %d = %+v, want %+v", i, got, w)
 		}
 	}
+}
+
+// mcpRig runs serveMCP on a pipe that stays open, against a fake app: a move
+// lasts until a stop arrives or its request is closed, as in the real one.
+type mcpRig struct {
+	t      *testing.T
+	in     *io.PipeWriter
+	out    *bufio.Scanner
+	cancel context.CancelFunc
+	done   chan error
+	moving chan struct{} // receives once per started move or dock
+	free   chan struct{} // closed or sent to: ends a move normally, lets a dock reply
+
+	mu     sync.Mutex
+	log    []string
+	halted chan struct{} // closed by a stop while a move runs
+}
+
+func newMCPRig(t *testing.T, stopsMove bool) *mcpRig {
+	r := &mcpRig{t: t, done: make(chan error, 1), moving: make(chan struct{}, 8), free: make(chan struct{}, 8)}
+	c := client{base: "http://127.0.0.1:8765", token: "tok", http: &http.Client{Transport: roundTripFunc(func(q *http.Request) (*http.Response, error) {
+		path := q.URL.Path
+		halted := make(chan struct{})
+		r.mu.Lock()
+		r.log = append(r.log, path)
+		if path == "/v1/move" {
+			r.halted = halted
+		} else if path == "/v1/stop" && r.halted != nil && stopsMove {
+			close(r.halted)
+			r.halted = nil
+		}
+		r.mu.Unlock()
+		body := `{"path":"` + path + `"}`
+		if path == "/v1/move" || path == "/v1/dock" {
+			r.moving <- struct{}{}
+			select {
+			case <-halted:
+				body = `{"completed":false,"stopped_by":"cancelled"}`
+			case <-r.free:
+			case <-q.Context().Done():
+				return nil, q.Context().Err()
+			}
+		}
+		r.mu.Lock()
+		r.log = append(r.log, path+" answered")
+		r.mu.Unlock()
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}}
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	r.in, r.out, r.cancel = inW, bufio.NewScanner(outR), cancel
+	go func() { r.done <- serveMCP(ctx, c, inR, outW) }()
+	t.Cleanup(func() { cancel(); inW.Close(); outR.Close() })
+	return r
+}
+
+func toolCall(id int, name, args string) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"scoutdeck_%s","arguments":%s}}`, id, name, args)
+}
+
+func (r *mcpRig) send(lines ...string) {
+	r.t.Helper()
+	if _, err := io.WriteString(r.in, strings.Join(lines, "\n")+"\n"); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *mcpRig) wait(ch <-chan struct{}) {
+	r.t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		r.t.Fatal("the fake app was not called")
+	}
+}
+
+// want reads the next reply and checks its id, error flag and text.
+func (r *mcpRig) want(id int, isErr bool, text string) {
+	r.t.Helper()
+	got := make(chan bool, 1)
+	go func() { got <- r.out.Scan() }()
+	select {
+	case ok := <-got:
+		if !ok {
+			r.t.Fatalf("no reply %d", id)
+		}
+	case <-time.After(5 * time.Second):
+		r.t.Fatalf("reply %d did not come", id)
+	}
+	var m struct {
+		ID     int `json:"id"`
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(r.out.Bytes(), &m); err != nil {
+		r.t.Fatal(err)
+	}
+	if m.ID != id || m.Result.IsError != isErr || text != "" && (len(m.Result.Content) != 1 || !strings.Contains(m.Result.Content[0].Text, text)) {
+		r.t.Fatalf("reply = %s, want id %d, isError %v, text %q", r.out.Bytes(), id, isErr, text)
+	}
+}
+
+func (r *mcpRig) calls() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.log)
+}
+
+func (r *mcpRig) wantCalls(want ...string) {
+	r.t.Helper()
+	if got := r.calls(); !slices.Equal(got, want) {
+		r.t.Fatalf("calls = %q, want %q", got, want)
+	}
+}
+
+func TestMCPStopReachesARunningMove(t *testing.T) {
+	r := newMCPRig(t, true)
+	r.send(toolCall(1, "move", `{"distance_m":3}`))
+	r.wait(r.moving)
+	r.send(toolCall(2, "turn", `{"degrees":90}`), toolCall(3, "light", `{"setting":"dim"}`))
+	time.Sleep(mcpBatchGap + 50*time.Millisecond)
+	r.send(toolCall(4, "stop", `{}`), toolCall(5, "dock", `{}`))
+	r.want(1, false, `"stopped_by":"cancelled"`)
+	r.want(2, true, "cancelled by stop")
+	r.want(3, false, "/v1/light")
+	r.want(4, false, "/v1/stop")
+	r.wait(r.moving)
+	r.free <- struct{}{}
+	r.want(5, false, "/v1/dock")
+	calls := r.calls()
+	if slices.Contains(calls, "/v1/turn") || slices.Index(calls, "/v1/stop") > slices.Index(calls, "/v1/move answered") ||
+		slices.Index(calls, "/v1/dock") < slices.Index(calls, "/v1/stop answered") {
+		t.Fatalf("calls = %q", calls)
+	}
+}
+
+func TestMCPStopBeforeTheMovementBegins(t *testing.T) {
+	// The app handled the stop first, so the move goes on: its request is closed.
+	r := newMCPRig(t, false)
+	r.send(toolCall(1, "move", `{"distance_m":3}`))
+	r.wait(r.moving)
+	time.Sleep(mcpBatchGap + 50*time.Millisecond)
+	r.send(toolCall(2, "stop", `{}`))
+	r.want(1, true, "context canceled")
+	r.want(2, false, "/v1/stop")
+
+	// A dock call is stopped again once it has been accepted.
+	r = newMCPRig(t, false)
+	r.send(toolCall(1, "dock", `{}`))
+	r.wait(r.moving)
+	time.Sleep(mcpBatchGap + 50*time.Millisecond)
+	r.send(toolCall(2, "stop", `{}`))
+	for i := 0; i < 500 && !slices.Contains(r.calls(), "/v1/stop answered"); i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	r.free <- struct{}{}
+	r.want(1, false, "/v1/dock")
+	r.want(2, false, "/v1/stop")
+	r.wantCalls("/v1/dock", "/v1/stop", "/v1/stop answered", "/v1/dock answered", "/v1/stop", "/v1/stop answered")
+}
+
+func TestMCPBatchWithStopRunsInOrder(t *testing.T) {
+	r := newMCPRig(t, true)
+	r.send(toolCall(1, "move", `{"distance_m":1}`), toolCall(2, "turn", `{"degrees":90}`), toolCall(3, "stop", `{}`))
+	r.wait(r.moving)
+	time.Sleep(50 * time.Millisecond)
+	r.wantCalls("/v1/move")
+	r.free <- struct{}{}
+	r.want(1, false, "/v1/move")
+	r.want(2, false, "/v1/turn")
+	r.want(3, false, "/v1/stop")
+}
+
+func TestMCPCancelledNotification(t *testing.T) {
+	cancel := func(id int, reason string) string {
+		return fmt.Sprintf(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":%d,"reason":%q}}`, id, reason)
+	}
+	r := newMCPRig(t, true)
+	r.send(toolCall(1, "move", `{"distance_m":3}`), toolCall(2, "turn", `{"degrees":90}`), toolCall(3, "status", `{}`), toolCall(4, "stop", `{}`))
+	r.wait(r.moving)
+	r.send(cancel(1, "McpError: MCP error -32001: Request timed out"))
+	r.send(cancel(2, "user"), cancel(3, "user"), cancel(4, "user"))
+	time.Sleep(50 * time.Millisecond)
+	r.wantCalls("/v1/move")
+	r.send(cancel(1, "user interrupted"))
+	r.want(1, true, "context canceled")
+	r.want(2, true, "cancelled")
+	r.want(3, false, "/v1/status")
+	r.want(4, false, "/v1/stop")
+}
+
+func TestMCPReturnsWhenInterrupted(t *testing.T) {
+	ended := func(r *mcpRig) {
+		t.Helper()
+		select {
+		case err := <-r.done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("serveMCP still waits for input")
+		}
+	}
+	r := newMCPRig(t, true)
+	r.cancel()
+	ended(r)
+
+	r = newMCPRig(t, true)
+	r.send(toolCall(1, "move", `{"distance_m":3}`), `{"jsonrpc":"2.0","id":2,"method":"ping"}`)
+	r.wait(r.moving)
+	time.Sleep(50 * time.Millisecond)
+	r.cancel()
+	r.want(1, true, "context canceled")
+	r.want(2, false, "")
+	ended(r)
 }

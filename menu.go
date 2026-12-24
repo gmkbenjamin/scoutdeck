@@ -166,6 +166,11 @@ func (m *robotMenu) scan(a *application) {
 	}()
 }
 
+// typing reports whether the page takes typed text, so letters are not keys.
+func (m *robotMenu) typing() bool {
+	return m.page == menuWiFiCredentials || m.page == menuRouteName || m.page == menuRestore
+}
+
 // update returns true while the menu owns the keyboard.
 func (m *robotMenu) update(g *Game) bool {
 	if m.page == menuClosed {
@@ -408,7 +413,7 @@ func (m *robotMenu) applyWiFi(a *application, ssid, key string) {
 		}
 		m.set("Switching networks…", false)
 		if err := switchWiFi(ctx, ssid, key); err != nil {
-			m.set(err.Error()+". The saved setting applies at next boot; the watchdog reverts it if it fails.", true)
+			m.set(err.Error()+fmt.Sprintf(". The saved setting applies at the robot's next restart. If the robot is offline in %d minutes, it goes back to the previous Wi-Fi.", int(agent.WiFiRevertAfter/time.Minute)), true)
 			return
 		}
 		log.Printf("robot switching to Wi-Fi %q", ssid)

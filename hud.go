@@ -673,6 +673,9 @@ func (h *hud) drawConnect(screen *ebiten.Image, g *Game, w float64) {
 	if scanning || len(found) > 0 {
 		ph += 40
 	}
+	if phase == connClosing {
+		ph += 34
+	}
 	x, y := (w-pw)/2, (1080-ph)/2
 	h.panel(screen, x, y, pw, ph, color.NRGBA{24, 27, 33, 255})
 	h.text(screen, "ScoutDeck", 44, true, x+40, y+60, colText, text.AlignStart)
@@ -703,7 +706,7 @@ func (h *hud) drawConnect(screen *ebiten.Image, g *Game, w float64) {
 		shown += "|"
 	}
 	if field == "" && phase != connConnecting {
-		h.text(screen, "e.g. 192.168.1.97", 28, false, x+62, fy+32, colFaint, text.AlignStart)
+		h.text(screen, "e.g. 192.0.2.10", 28, false, x+62, fy+32, colFaint, text.AlignStart)
 	}
 	h.text(screen, shown, 28, false, x+62, fy+32, colText, text.AlignStart)
 
@@ -746,7 +749,15 @@ func (h *hud) drawConnect(screen *ebiten.Image, g *Game, w float64) {
 	case connConnecting:
 		dots := strings.Repeat(".", int(time.Now().UnixMilli()/400%4))
 		h.text(screen, "Connecting to "+t.Host+dots, 20, true, x+40, cy+8, colWarn, text.AlignStart)
-	case connFailed:
+	case connClosing, connFailed:
+		if phase == connClosing {
+			line := "Disconnecting"
+			if next := g.app.pendingHost(); next != "" {
+				line += ", then connecting to " + next
+			}
+			h.text(screen, h.fit(line+"...", 20, true, pw-80), 20, true, x+40, cy+8, colWarn, text.AlignStart)
+			cy += 38
+		}
 		for i, line := range h.wrap(errText, 18, pw-80, 3) {
 			h.text(screen, line, 18, false, x+40, cy+float64(i)*26, colBad, text.AlignStart)
 		}
@@ -849,8 +860,13 @@ func (h *hud) drawMenu(screen *ebiten.Image, g *Game, w float64) {
 			case miRoutes:
 				if n, _, _ := g.app.routes.recordingRoute(); n != "" {
 					detail = "Recording " + n + " now · open to save it"
-				} else if c := len(g.app.routes.List()); c > 0 {
-					detail = fmt.Sprintf("%d saved · %s", c, detail)
+				} else {
+					if c := len(g.app.routes.List()); c > 0 {
+						detail = fmt.Sprintf("%d saved · %s", c, detail)
+					}
+					if n := g.app.routes.unsavedRoute(); n != "" {
+						detail = n + " is not saved yet · " + detail
+					}
 				}
 			}
 			if i == m.sel {
@@ -1039,6 +1055,9 @@ func (h *hud) drawMenu(screen *ebiten.Image, g *Game, w float64) {
 		for i, line := range h.wrap(status, 18, pw-80, 3) {
 			h.text(screen, line, 18, false, x+40, y+ph-110+float64(i)*26, c, text.AlignStart)
 		}
+	}
+	if hint := footer + "      X stop"; footer != "" && !g.menu.typing() && h.width(hint, 16, false) <= pw-80 {
+		footer = hint
 	}
 	if footer != "" {
 		h.text(screen, footer, 16, false, x+40, y+ph-30, colDim, text.AlignStart)

@@ -27,14 +27,14 @@ MCP server.
 ```sh
 python3 scripts/build.py --out dist # builds dist/scoutdeck, dist/scoutdeckctl (+ scoutdeck-voice on Apple Silicon)
 ./dist/scoutdeck                    # enter the robot IP in the window (saved for next time)
-./dist/scoutdeck -host 192.168.1.97 # or pass it once; run ./dist/scoutdeck -h for all flags
+./dist/scoutdeck -host 192.0.2.10   # or pass it once; run ./dist/scoutdeck -h for all flags
 ```
 
 Or use `go build -trimpath -o dist/scoutdeck .`, or on Windows PowerShell:
 
 ```powershell
 py scripts\build.py --out dist
-.\dist\scoutdeck.exe -host 192.168.1.97
+.\dist\scoutdeck.exe -host 192.0.2.10
 ```
 
 To build a release bundle (`dist/ScoutDeck.app` on macOS and `dist/scoutdeck-<os>-<arch>.zip`):
@@ -70,7 +70,9 @@ building without the macOS 26 SDK.
 - **Voice assistant (`-voice` or `V`):** `scoutdeck-voice` runs on-device speech
   recognition and Apple foundation model tool calling on Apple silicon macOS
   26+, speaking replies via the robot speaker. Supports `--source mac` and
-  `--text "…" --dry-run` (wake word: `"Scout, …"`).
+  `--text "…" --dry-run` (wake word: `"Scout, …"`). "Stop" works at any moment
+  during a voice move or turn, also without the wake word; other commands wait
+  for the move to end.
 - **Phone & browser UI (`127.0.0.1:8765`):** Responsive HUD with touch joystick
   and talk/listen controls. Pair from `M` → **Phone & tablet** using Tailscale
   (`tailscale serve`, QR scan) or LAN HTTP (`L` or `-lan`) and the 6-digit
@@ -95,6 +97,10 @@ building without the macOS 26 SDK.
 | Voice assistant on/off | `V` | — |
 | Clean HUD / fullscreen / controls | `Tab` / `F` / `?` | — |
 | Robot menu / exit | `M` / `Esc` | — / `Menu` |
+
+Stop also works while the Robot menu is open; in its text fields `X` types the
+letter, so use the controller there. Switching to another window releases held
+driving keys but does not end docking, a move or a patrol.
 
 Run `-input-test` to verify keyboard and gamepad mappings offline (Xbox
 controllers pair over Bluetooth on macOS; use `-c keyboard` or `-c gamepad` to

@@ -106,6 +106,7 @@ function renderStatus(s) {
   $("liveDot").style.background = camLive ? "var(--good)" : "var(--warn)";
   $("live").textContent = camLive ? "LIVE" : "NO VIDEO";
   $("live").style.color = camLive ? "var(--good)" : "var(--warn)";
+  statusArrived(!!camLive);
 
   let owner = (s.control && s.control.owner) || "stopped";
   if (owner === "agent" && s.activity && s.activity.kind) owner = s.activity.kind;
@@ -166,6 +167,7 @@ function renderDock(op) {
   else line.textContent = "";
 }
 
+const CANT_REACH = "Can't reach the ScoutDeck app on the computer";
 async function pollStatus() {
   if (document.hidden || !state.paired) return;
   try {
@@ -173,7 +175,8 @@ async function pollStatus() {
   } catch (err) {
     if (err.message !== "not paired") {
       app.dataset.state = "offline";
-      $("stageMsg").textContent = "Can't reach the ScoutDeck app on the computer";
+      $("stageMsg").textContent = CANT_REACH;
+      if (videoBroken()) showAppGone();
     }
   }
 }
@@ -181,8 +184,10 @@ async function pollStatus() {
 // ---------- Video ----------
 let videoLoaded = false;
 let videoRetry = null;
+let videoStarted = 0;
 function startVideo() {
   clearTimeout(videoRetry);
+  videoStarted = Date.now();
   $("video").src = "/v1/video.mjpeg?t=" + Date.now();
 }
 $("video").addEventListener("load", () => { videoLoaded = true; });
@@ -190,6 +195,63 @@ $("video").addEventListener("error", () => {
   clearTimeout(videoRetry);
   videoRetry = setTimeout(startVideo, 2000);
 });
+const videoBroken = () => $("video").complete && $("video").naturalWidth === 0;
+
+// The app ends the video after 3 s without frames, and a stream that ends
+// normally fires no error event, so the status decides when to ask again.
+let prevCam = null; // camera state in the last status; null before the first one
+let lastStatusOk = Date.now();
+let frozen = false; // no status and no moving picture: see watchPicture
+function statusArrived(cam) {
+  const back = cam && prevCam === false;
+  const broken = cam && videoStarted > 0 && Date.now() - videoStarted >= 2000 && videoBroken();
+  const thawed = frozen;
+  prevCam = cam;
+  resetWatch();
+  if (back || broken || thawed) startVideo();
+}
+
+function showAppGone() {
+  app.dataset.video = "stale";
+  $("liveDot").style.background = $("live").style.color = "var(--warn)";
+  $("live").textContent = "OFFLINE";
+  // Both show the last status as if it were current. The next one draws them again.
+  $("range").hidden = true;
+  $("detLayer").replaceChildren();
+}
+
+// Without a status for a while, check whether the picture still moves. The video
+// has its own connection, so it can be fine while status requests fail or hang.
+const PATCH = 48; // unscaled, so that camera noise in a still scene counts as movement
+const patches = document.createElement("canvas");
+patches.width = 3 * PATCH; patches.height = PATCH;
+const patchCtx = patches.getContext("2d", { willReadFrequently: true });
+let lastPatches = null, stillFor = 0;
+function resetWatch() {
+  lastStatusOk = Date.now();
+  lastPatches = null; stillFor = 0; frozen = false;
+}
+function watchPicture() {
+  const silent = Date.now() - lastStatusOk;
+  if (document.hidden || !state.paired || silent <= 1000) return;
+  try {
+    const v = $("video");
+    patchCtx.clearRect(0, 0, patches.width, PATCH);
+    [0.25, 0.5, 0.75].forEach((f, i) => {
+      const at = (size) => Math.max(0, Math.round(size * f - PATCH / 2));
+      patchCtx.drawImage(v, at(v.naturalWidth), at(v.naturalHeight), PATCH, PATCH, i * PATCH, 0, PATCH, PATCH);
+    });
+    const now = patchCtx.getImageData(0, 0, patches.width, PATCH).data;
+    stillFor = lastPatches && now.every((b, i) => b === lastPatches[i]) ? stillFor + 1 : 0;
+    lastPatches = now;
+  } catch { stillFor = 3; } // no picture at all
+  if (silent > 3000 && stillFor >= 3) {
+    frozen = true;
+    showAppGone();
+    $("stageMsg").textContent = CANT_REACH;
+  }
+}
+setInterval(watchPicture, 1000);
 
 // ---------- Driving ----------
 function currentMotion() {
@@ -231,6 +293,7 @@ setInterval(driveTick, 100);
 
 function releaseAll() {
   state.keys.clear();
+  held.clear();
   state.joy = { x: 0, y: 0 };
   state.strafe = 0;
   resetJoystick();
@@ -239,7 +302,7 @@ function releaseAll() {
 window.addEventListener("blur", releaseAll);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) releaseAll();
-  else { pollStatus(); startVideo(); }
+  else { resetWatch(); pollStatus(); startVideo(); }
 });
 
 async function keepAwake() {
@@ -380,19 +443,58 @@ $("unpairBtn").addEventListener("click", async () => {
 
 // ---------- Keyboard ----------
 const DRIVE_KEYS = new Set(["w", "a", "s", "d", "q", "e", "arrowup", "arrowdown", "arrowleft", "arrowright"]);
+
+// macOS browsers send no keyup for a key released while Cmd is down. The key was
+// released for certain only if it was repeating under Cmd and the repeats stopped.
+const APPLE = /mac|iphone|ipad/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "");
+const held = new Map(); // held key -> { last, gap, repeat, cmdRepeats, quiet }, times in ms
+function hold(k) {
+  if (APPLE && !held.has(k)) held.set(k, { last: 0, gap: 0, repeat: false, cmdRepeats: 0, quiet: 0 });
+}
+function noteKey(e) {
+  if (!e.key || e.key === "Meta" || e.key === "CapsLock" || e.key === "Fn") return;
+  const k = e.key.toLowerCase();
+  // Another key may have taken over the repeat. macOS keeps some shortcuts to
+  // itself (Cmd+Shift+4), so a second modifier counts as another key.
+  held.forEach((n, other) => { if (other !== k) n.cmdRepeats = 0; });
+  const n = held.get(k);
+  if (!n) return;
+  if (e.repeat && n.repeat) n.gap = Math.max(n.gap, e.timeStamp - n.last);
+  n.cmdRepeats = e.repeat && e.metaKey && !e.shiftKey && !e.ctrlKey && !e.altKey ? n.cmdRepeats + 1 : 0;
+  n.repeat = e.repeat;
+  n.last = e.timeStamp;
+  n.quiet = 0;
+}
+let heldChecked = performance.now();
+setInterval(() => {
+  const now = performance.now(), passed = Math.min(now - heldChecked, 200); // a stalled page is not silence
+  heldChecked = now;
+  held.forEach((n, k) => {
+    n.quiet += passed;
+    if (n.cmdRepeats < 2 || n.quiet <= Math.max(700, 4 * n.gap)) return;
+    held.delete(k);
+    if (k === "t") talkStop();
+    else state.keys.delete(k);
+  });
+  // Nothing after the limit is recorded, so send it even if the keyup never comes.
+  if (APPLE && talk.active && talk.byKey && Date.now() - talk.started >= TALK_LIMIT) talkStop();
+}, 100);
+
 window.addEventListener("keydown", (e) => {
+  noteKey(e);
   if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.toLowerCase();
-  if (DRIVE_KEYS.has(k)) { state.keys.add(k); e.preventDefault(); return; }
+  if (DRIVE_KEYS.has(k)) { state.keys.add(k); hold(k); e.preventDefault(); return; }
   if (e.repeat) return;
   if (k === "escape" && !$("menu").hidden) { closeSheet(); return; }
-  if (k === "t") { e.preventDefault(); talkStart(); return; }
+  if (k === "t") { e.preventDefault(); talkStart(true); if (talk.active && talk.byKey) hold(k); return; }
   const act = { x: stopAll, h: toggleDock, " ": snapshot, r: toggleRec, g: toggleGuard, o: () => setSpeed(state.speed - 1), p: () => setSpeed(state.speed + 1), 9: () => light(0), 0: () => light(1) }[k];
   if (act) { e.preventDefault(); act(); }
 });
 window.addEventListener("keyup", (e) => {
   const k = e.key.toLowerCase();
   state.keys.delete(k);
+  held.delete(k);
   if (k === "t") talkStop();
 });
 
@@ -453,6 +555,7 @@ function renderExtras(s) {
   chips.replaceChildren();
   const chip = (text, kind) => chips.append(el("span", "chip " + kind, text));
   const rec = s.recording || {};
+  if (state.recording && !rec.active && rec.error) toast(rec.error, "bad", 8000);
   state.recording = !!rec.active;
   if (rec.active) chip("● REC " + fmtTime(rec.seconds || 0), "bad");
   const g = s.guard || {};
@@ -601,20 +704,23 @@ $("turnBtn").addEventListener("click", turnAround);
 // ---------- Listen and push-to-talk ----------
 $("listenBtn").addEventListener("click", () => {
   const a = $("listenAudio");
-  if (!a.paused) { a.pause(); a.removeAttribute("src"); a.load(); $("listenBtn").classList.remove("on"); $("listenBtn").textContent = "Listen"; return; }
+  if (!a.paused && !a.error) { a.pause(); a.removeAttribute("src"); a.load(); $("listenBtn").classList.remove("on"); $("listenBtn").textContent = "Listen"; return; }
   a.src = "/v1/microphone.aac?t=" + Date.now();
   a.play().then(() => { $("listenBtn").classList.add("on"); $("listenBtn").textContent = "Listening"; })
     .catch((err) => toast("Can't play the robot's microphone here: " + err.message, "bad"));
 });
 
-const talk = { stream: null, ctx: null, node: null, chunks: [], rate: 48000, active: false, started: 0 };
-async function talkStart() {
+["ended", "error"].forEach((t) => $("listenAudio").addEventListener(t, () => { $("listenBtn").classList.remove("on"); $("listenBtn").textContent = "Listen"; }));
+
+const TALK_LIMIT = 29000;
+const talk = { stream: null, ctx: null, node: null, chunks: [], rate: 48000, active: false, started: 0, byKey: false };
+async function talkStart(byKey) {
   if (talk.active) return;
   if (!navigator.mediaDevices || !window.isSecureContext) {
     toast("Talking needs the HTTPS (Tailscale) address or the computer's own browser", "bad");
     return;
   }
-  talk.active = true; talk.chunks = []; talk.started = Date.now();
+  talk.active = true; talk.chunks = []; talk.started = Date.now(); talk.byKey = byKey === true;
   $("talkBtn").classList.add("on-bad"); $("talkBtn").textContent = "Talking…";
   try {
     talk.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
@@ -624,7 +730,7 @@ async function talkStart() {
     const src = talk.ctx.createMediaStreamSource(talk.stream);
     talk.node = talk.ctx.createScriptProcessor(4096, 1, 1);
     talk.node.onaudioprocess = (e) => {
-      if (talk.active && Date.now() - talk.started < 29000) talk.chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+      if (talk.active && Date.now() - talk.started < TALK_LIMIT) talk.chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
     };
     src.connect(talk.node); talk.node.connect(talk.ctx.destination);
   } catch (err) {
@@ -633,6 +739,7 @@ async function talkStart() {
   }
 }
 function talkCleanup() {
+  held.delete("t");
   if (talk.node) { talk.node.disconnect(); talk.node.onaudioprocess = null; }
   if (talk.ctx) talk.ctx.close();
   if (talk.stream) talk.stream.getTracks().forEach((t) => t.stop());
@@ -775,20 +882,32 @@ function renderRouteRecording(rr) {
   $("routeRec").hidden = !!rr.active;
   $("routeRecLive").hidden = !rr.active;
   if (rr.active) { $("routeRecName").textContent = rr.name; $("routeRecSteps").textContent = `${rr.steps} steps · ${fmtTime(rr.seconds || 0)}`; }
+  // A recording that could not be saved. While another one runs, Save and Discard belong to that.
+  $("routeUnsaved").hidden = !!rr.active || !rr.unsaved;
+  $("routeUnsavedName").textContent = rr.unsaved || "";
 }
 $("routeStart").addEventListener("click", async () => {
   const name = $("routeName").value.trim();
   if (!name) { toast("Name the route first", "bad"); return; }
-  try { await api("/v1/routes/record", { method: "POST", body: { name } }); $("routeName").value = ""; closeSheet(); toast("Recording " + name + ": drive the route, then open Patrols and Save"); pollStatus(); }
+  try {
+    const r = await api("/v1/routes/record", { method: "POST", body: { name } });
+    $("routeName").value = ""; closeSheet(); toast("Recording " + name + ": drive the route, then open Patrols and Save");
+    if (r.note) toast(r.note, "bad", 8000);
+    pollStatus();
+  }
   catch (err) { toast(err.message, "bad"); }
 });
-$("routeSave").addEventListener("click", async () => {
+async function saveRecording() {
   try { const r = await api("/v1/routes/record/stop", { method: "POST", body: { discard: false } }); toast(`Saved ${r.name}: ${r.steps.length} steps`, "good"); loadRoutes(); }
-  catch (err) { toast(err.message, "bad"); }
-});
-$("routeDiscard").addEventListener("click", async () => {
+  catch (err) { toast(err.message, "bad"); loadRoutes(); }
+}
+async function discardRecording() {
   try { await api("/v1/routes/record/stop", { method: "POST", body: { discard: true } }); loadRoutes(); } catch (err) { toast(err.message, "bad"); }
-});
+}
+$("routeSave").addEventListener("click", saveRecording);
+$("routeDiscard").addEventListener("click", discardRecording);
+$("routeUnsavedSave").addEventListener("click", saveRecording);
+$("routeUnsavedDiscard").addEventListener("click", discardRecording);
 
 async function loadClips() {
   const list = $("clipList");
@@ -924,6 +1043,7 @@ $("sayBtn").addEventListener("click", async () => {
 let started = false;
 function start() {
   state.paired = true;
+  resetWatch();
   if (started) { pollStatus(); startVideo(); return; }
   started = true;
   pollStatus();

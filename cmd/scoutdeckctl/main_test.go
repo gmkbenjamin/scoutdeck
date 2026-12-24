@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gmkbenjamin/scoutdeck/internal/control"
+	"github.com/gmkbenjamin/scoutdeck/internal/motion"
 )
 
 func TestEnvAndTokenFallback(t *testing.T) {
@@ -73,6 +78,40 @@ func TestClientAuthAndFailures(t *testing.T) {
 	if _, err := c.json(context.Background(), "POST", "/v1/dock", nil); err == nil || !strings.Contains(err.Error(), "already active") {
 		t.Fatal(err)
 	}
+}
+
+// The longest route list the app can hold arrives whole, in the CLI and MCP.
+func TestLongestRouteListIsComplete(t *testing.T) {
+	const long = -1.2345678901234567e-05
+	steps := make([]motion.Step, motion.MaxRouteSteps)
+	for i := range steps {
+		steps[i] = motion.Step{Motion: control.Motion{X: -0.12, Y: -0.12, Z: -1.23}, Seconds: long, Distance: long, Turn: long, Commanded: long}
+	}
+	routes := make([]motion.Route, 50)
+	for i := range routes {
+		routes[i] = motion.Route{Name: strings.Repeat("r", 40), Steps: steps}
+	}
+	want, err := json.Marshal(map[string]any{"routes": routes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(want) }))
+	defer s.Close()
+	c := client{base: s.URL, token: "test", http: s.Client()}
+	got, err := c.json(context.Background(), "GET", "/v1/routes", nil)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("got %d of %d bytes, err %v", len(got), len(want), err)
+	}
+	for _, tool := range mcpTools() {
+		if tool.Name != "scoutdeck_routes" {
+			continue
+		}
+		content, err := tool.call(context.Background(), c, nil)
+		if err != nil || content[0]["text"] != string(want) {
+			t.Fatalf("the MCP route list is cut off, err %v", err)
+		}
+	}
+	t.Logf("%d bytes", len(want))
 }
 
 func TestHelpAndUnknownCommandNeedNoToken(t *testing.T) {

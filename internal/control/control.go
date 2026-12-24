@@ -25,6 +25,11 @@ type Snapshot struct {
 	Error  string `json:"error,omitempty"`
 }
 
+// ManualError refuses a command because a person has the manual controls.
+type ManualError string
+
+func (e ManualError) Error() string { return string(e) }
+
 type Controller struct {
 	mu                    sync.Mutex
 	manual, agent         Motion
@@ -79,7 +84,7 @@ func (c *Controller) Drive(m Motion, ttl time.Duration, now time.Time) error {
 		return fmt.Errorf("controller is shutting down")
 	}
 	if now.Sub(c.manualAt) < ManualTimeout && (c.halt || c.release || c.manual != (Motion{})) {
-		return fmt.Errorf("manual controls have priority; release them first")
+		return ManualError("manual controls have priority; release them first")
 	}
 	c.agent, c.expires = m, now.Add(ttl)
 	return nil
@@ -102,7 +107,7 @@ func (c *Controller) CheckAutonomy(now time.Time) error {
 		return fmt.Errorf("controller is shutting down")
 	}
 	if now.Sub(c.manualAt) < ManualTimeout && (c.halt || c.release || c.manual != (Motion{})) {
-		return fmt.Errorf("manual controls have priority; release them before docking")
+		return ManualError("manual controls have priority; release them before docking")
 	}
 	return nil
 }

@@ -23,8 +23,10 @@ type sensors struct {
 	night   int // -1 unknown, 0 day, 1 night (IR)
 	limited time.Time
 	objects []detection // recent detections from the robot, for the HUD
-	// originAtDock: the tracker origin is the docked position.
-	originAtDock bool
+	// mapAtDock: the map origin was taken on the dock. Only the map's label
+	// uses it; see mapStartsAtDock.
+	mapAtDock      bool
+	mapAssumedDock time.Time // until when to assume so without a battery report
 }
 
 type detection struct {

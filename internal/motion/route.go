@@ -32,6 +32,16 @@ type Step struct {
 	Seconds  float64        `json:"seconds"`
 	Distance float64        `json:"distance_m"` // measured along the commanded axis
 	Turn     float64        `json:"turn_rad"`   // measured rotation
+	// Commanded is how far the commands really sent would have moved the robot
+	// along a straight step. Routes recorded by older versions don't have it.
+	Commanded float64 `json:"commanded_m,omitempty"`
+}
+
+// Straight reports whether the step was a pure run ahead, back or sideways
+// that moved the robot noticeably.
+func (s Step) Straight() bool {
+	m := s.Motion
+	return m.Z == 0 && (m.X == 0) != (m.Y == 0) && math.Abs(s.Distance) > 0.03
 }
 
 var routeName = regexp.MustCompile(`^[\p{L}\p{N} _.'-]{1,40}$`)
@@ -52,6 +62,9 @@ type Recorder struct {
 	began time.Time
 	at    time.Time
 	first time.Time
+
+	sent   control.Motion // sent to the robot since sentAt
+	sentAt time.Time
 }
 
 // MaxRouteSteps bounds a recording; at 10 Hz with changing input this is
@@ -61,6 +74,14 @@ const MaxRouteSteps = 2000
 // Sample adds the command in force at now, with the pose at that moment.
 // Idle time before the first movement is not recorded.
 func (r *Recorder) Sample(m control.Motion, p Pose, now time.Time) {
+	r.SampleSent(m, m, p, now)
+}
+
+// SampleSent is Sample for a command m that reached the robot as sent, e.g.
+// slowed down by the obstacle guard.
+func (r *Recorder) SampleSent(m, sent control.Motion, p Pose, now time.Time) {
+	r.advance(now)
+	r.sent = quantize(sent)
 	m = quantize(m)
 	if r.cur != nil && (r.cur.Motion == m || sameAxis(r.cur.Motion, m)) {
 		// Same single-axis direction at a different speed (ramping, a
@@ -82,6 +103,21 @@ func (r *Recorder) Sample(m control.Motion, p Pose, now time.Time) {
 	}
 	r.cur = &Step{Motion: m}
 	r.start, r.began = p, now
+}
+
+// advance adds what was sent since the last sample to the current step.
+func (r *Recorder) advance(now time.Time) {
+	if r.cur != nil {
+		dt := now.Sub(r.sentAt).Seconds()
+		switch m := r.cur.Motion; {
+		case m.Z != 0:
+		case m.X == 0 && m.Y != 0:
+			r.cur.Commanded += r.sent.Y * math.Copysign(dt, m.Y)
+		case m.Y == 0 && m.X != 0:
+			r.cur.Commanded += r.sent.X * math.Copysign(dt, m.X)
+		}
+	}
+	r.sentAt = now
 }
 
 func (r *Recorder) close(p Pose, now time.Time) {
@@ -107,6 +143,7 @@ func (r *Recorder) close(p Pose, now time.Time) {
 
 // Finish closes the recording. Trailing idle time is dropped.
 func (r *Recorder) Finish(name string, p Pose, now time.Time) (Route, error) {
+	r.advance(now)
 	r.close(p, now)
 	steps := r.steps
 	for len(steps) > 0 && steps[len(steps)-1].Motion == (control.Motion{}) {
@@ -158,7 +195,9 @@ func quantize(m control.Motion) control.Motion {
 
 // Plan converts a recorded step into what replay should do: a closed-loop
 // goal when the step was a pure turn or straight line with a measured
-// result, otherwise the raw command for the recorded time.
+// result, otherwise the raw command for the recorded time. A straight step
+// remembers only its fastest speed, so without odometry it may need less time
+// to cover the distance that was commanded.
 func (s Step) Plan(odometry bool) (goal *Goal, timed control.Motion, seconds float64) {
 	m := s.Motion
 	switch {
@@ -170,6 +209,8 @@ func (s Step) Plan(odometry bool) (goal *Goal, timed control.Motion, seconds flo
 		return &Goal{Kind: Drive, Target: s.Distance, Speed: clamp(math.Abs(m.Y), MinSpeed, 0.3)}, m, 0
 	case odometry && m.Y == 0 && m.Z == 0 && math.Abs(s.Distance) > 0.03:
 		return &Goal{Kind: Strafe, Target: s.Distance, Speed: clamp(math.Abs(m.X), MinSpeed, 0.2)}, m, 0
+	case s.Straight() && s.Commanded > 0:
+		return nil, m, math.Min(s.Seconds, s.Commanded/math.Abs(m.X+m.Y))
 	default:
 		return nil, m, s.Seconds
 	}
@@ -226,8 +267,8 @@ func approachTarget(p Pose) (x, y float64, final bool) {
 }
 
 // ApproachPlan returns the goals that take the robot from p toward the
-// approach point in front of the dock (the tracker origin, where the robot
-// sat docked facing +X), ending face-on to the dock. Callers should run only
+// approach point in front of the dock, ending face-on to it. p is relative to
+// the docked position (Tracker.FromDock), where the robot faced +X. Callers should run only
 // the first goal and plan again from the measured pose, so turn and drive
 // errors do not pile up and long or detoured trips arrive in pieces. An empty
 // plan means the robot is in place.

@@ -46,6 +46,10 @@ type Result struct {
 	Actions    []string
 	Speed      float64
 	Source     string
+	// StopHeld and Human tell a person's input from a Stop that only comes
+	// from losing focus or a controller: neither is set for those.
+	StopHeld bool // a Stop button is held
+	Human    bool // a person is stopping, driving or still holding controls
 }
 type Mapper struct {
 	KeyboardOnly                           bool
@@ -62,6 +66,34 @@ func Axis(v float64) float64 {
 	return math.Copysign((math.Min(1, math.Abs(v))-DeadZone)/(1-DeadZone), v)
 }
 
+// pick returns the controller that drives: the selected one while it is
+// connected, otherwise the first with a standard layout.
+func (m *Mapper) pick(pads []Pad) *Pad {
+	if m.KeyboardOnly {
+		return nil
+	}
+	for i := range pads {
+		if p := &pads[i]; p.Standard && m.hasPad && p.ID == m.selected {
+			return p
+		}
+	}
+	for i := range pads {
+		if pads[i].Standard {
+			return &pads[i]
+		}
+	}
+	return nil
+}
+
+// Selected returns the ID of the controller that Update would use, without
+// changing any state.
+func (m *Mapper) Selected(pads []Pad) (int, bool) {
+	if p := m.pick(pads); p != nil {
+		return p.ID, true
+	}
+	return 0, false
+}
+
 func (m *Mapper) Update(f Frame) Result {
 	if !m.initialized {
 		m.speed = .2
@@ -69,24 +101,7 @@ func (m *Mapper) Update(f Frame) Result {
 		m.initialized = true
 	}
 	r := Result{Speed: m.speed, Source: "Keyboard"}
-	var pad *Pad
-	if !m.KeyboardOnly {
-		for i := range f.Pads {
-			p := &f.Pads[i]
-			if p.Standard && m.hasPad && p.ID == m.selected {
-				pad = p
-				break
-			}
-		}
-		if pad == nil {
-			for i := range f.Pads {
-				if f.Pads[i].Standard {
-					pad = &f.Pads[i]
-					break
-				}
-			}
-		}
-	}
+	pad := m.pick(f.Pads)
 	changed := m.hasPad && (pad == nil || pad.ID != m.selected)
 	if changed {
 		m.blocked = true
@@ -128,6 +143,8 @@ func (m *Mapper) Update(f Frame) Result {
 		r.Source = "Paused - focus the window, then release controls"
 		return r
 	}
+	r.StopHeld = buttons&Stop != 0
+	r.Human = r.StopHeld
 	if pressed&Exit != 0 {
 		r.Quit = true
 		r.Stop = true
@@ -144,6 +161,7 @@ func (m *Mapper) Update(f Frame) Result {
 			m.blocked = false
 		} else {
 			r.Stop = true
+			r.Human = keyboardHeld || padHeld || buttons != 0
 			return r
 		}
 	}
@@ -180,6 +198,7 @@ func (m *Mapper) Update(f Frame) Result {
 	} else if pad != nil && m.padReady {
 		r.Motion = control.Motion{X: Axis(pad.RightX) * .2, Y: -Axis(pad.LeftY) * m.speed, Z: -Axis(pad.LeftX) * 1.8}
 	}
+	r.Human = r.Human || r.Motion != (control.Motion{})
 	for _, a := range []struct {
 		button Buttons
 		name   string

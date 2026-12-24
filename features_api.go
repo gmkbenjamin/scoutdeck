@@ -80,7 +80,7 @@ func (a *application) registerFeatures(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"pose": a.sensors.tracker.Pose(), "trail": trail, "odometry_feedback": a.sensors.tracker.OdometryValid()})
 	})
 	mux.HandleFunc("POST /v1/pose/reset", func(w http.ResponseWriter, r *http.Request) {
-		a.sensors.tracker.Reset(time.Now())
+		a.resetPose(time.Now())
 		writeJSON(w, 200, a.sensors.tracker.Pose())
 	})
 
@@ -113,7 +113,7 @@ func (a *application) registerFeatures(mux *http.ServeMux) {
 		if !readJSON(w, r, &in) {
 			return
 		}
-		if err := a.setGuard(in); err != nil {
+		if err := a.setGuard(nearestGuard(in)); err != nil {
 			fail(w, 500, err)
 			return
 		}
@@ -258,6 +258,9 @@ func (a *application) registerFeatures(mux *http.ServeMux) {
 		if name != "" {
 			rec["name"], rec["steps"], rec["seconds"] = name, steps, dur.Seconds()
 		}
+		if name := a.routes.unsavedRoute(); name != "" {
+			rec["unsaved"] = name
+		}
 		writeJSON(w, 200, map[string]any{"routes": a.routes.List(), "recording": rec})
 	})
 	mux.HandleFunc("POST /v1/routes/record", func(w http.ResponseWriter, r *http.Request) {
@@ -267,12 +270,18 @@ func (a *application) registerFeatures(mux *http.ServeMux) {
 		if !readJSON(w, r, &in) {
 			return
 		}
-		if err := a.StartRecording(strings.TrimSpace(in.Name)); err != nil {
+		name := strings.TrimSpace(in.Name)
+		if err := a.StartRecording(name); err != nil {
 			fail(w, 409, err)
 			return
 		}
 		a.notices.add("Recording route "+in.Name+": drive it, then save", noticeInfo)
-		writeJSON(w, 200, map[string]any{"recording": in.Name})
+		out := map[string]any{"recording": in.Name}
+		if note := a.routes.fullNote(name); note != "" {
+			a.notices.add(note, noticeBad)
+			out["note"] = note
+		}
+		writeJSON(w, 200, out)
 	})
 	mux.HandleFunc("POST /v1/routes/record/stop", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -298,7 +307,7 @@ func (a *application) registerFeatures(mux *http.ServeMux) {
 			fail(w, 409, err)
 			return
 		}
-		writeJSON(w, 202, a.act.snapshot(a.sensors.tracker.Pose()))
+		writeJSON(w, 202, a.act.snapshot(a.sensors.tracker.Travel()))
 	})
 	mux.HandleFunc("POST /v1/routes/{name}", func(w http.ResponseWriter, r *http.Request) {
 		cur, ok := a.routes.Get(r.PathValue("name"))
@@ -349,6 +358,16 @@ func (a *application) registerFeatures(mux *http.ServeMux) {
 		}
 		writeJSON(w, 200, map[string]bool{"spoken": true})
 	})
+}
+
+// nearestGuard moves values a client gave outside the ranges to the nearest
+// limit. 0 and below still mean the default; see GuardSettings.normalized.
+func nearestGuard(g GuardSettings) GuardSettings {
+	g.Sensitivity = min(g.Sensitivity, 5)
+	if g.Cooldown > 0 {
+		g.Cooldown = max(5, min(g.Cooldown, 600))
+	}
+	return g
 }
 
 // limitedBuffer refuses writes past a size limit.

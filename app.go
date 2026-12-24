@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -38,6 +39,7 @@ const (
 	connConnecting
 	connFailed
 	connReady
+	connClosing // the old connection is being closed after it was lost
 )
 
 type application struct {
@@ -73,7 +75,10 @@ type application struct {
 	connMu     sync.Mutex
 	connPhase  int
 	connErr    string
-	connNote   string // guidance shown on the connect screen, e.g. after a reset
+	connNote   string     // guidance shown on the connect screen, e.g. after a reset
+	lostReason string     // why the connection being closed was lost
+	pending    *target    // robot to connect to once that is done
+	linkMu     sync.Mutex // held for the whole of connect and disconnect
 	apiToken   string
 	voice      voiceAssistant
 	settingsMu sync.Mutex
@@ -82,6 +87,10 @@ type application struct {
 	codes      web.OneTimeCodes
 	suggest    string // address to prefill on the connect screen
 	notices    notices
+
+	// focusLostAt is when the window last lost focus with no controls held
+	// (unix nanos); see focusPause.
+	focusLostAt atomic.Int64
 
 	sensors     sensors
 	act         activity
@@ -93,6 +102,9 @@ type application struct {
 	battery     batteryHistory
 	odomMu      sync.Mutex
 	odomSub     *goroslib.Subscriber
+
+	// batterySSHFails: the last attempt to read the battery over SSH failed.
+	batterySSHFails atomic.Bool
 }
 
 func (a *application) dockManager() *docking.Manager {
@@ -133,6 +145,16 @@ func (a *application) connState() (int, string, target) {
 	return a.connPhase, a.connErr, a.target
 }
 
+// pendingHost returns the robot to connect to after the old connection is closed.
+func (a *application) pendingHost() string {
+	a.connMu.Lock()
+	defer a.connMu.Unlock()
+	if a.pending == nil {
+		return ""
+	}
+	return a.pending.Host
+}
+
 func (a *application) note() string {
 	a.connMu.Lock()
 	defer a.connMu.Unlock()
@@ -156,7 +178,9 @@ func (a *application) takeSuggestion() string {
 // lost tears down a connection that ended without the user quitting and
 // returns the window to the connect screen. Safe to call more than once.
 func (a *application) lost(reason, note string) {
+	a.connMu.Lock()
 	once := a.lostOnce
+	a.connMu.Unlock()
 	if once == nil {
 		return
 	}
@@ -166,6 +190,9 @@ func (a *application) lost(reason, note string) {
 			a.cancel()
 			return
 		}
+		a.connMu.Lock()
+		a.connPhase, a.connErr, a.connNote, a.lostReason = connClosing, reason, note, reason
+		a.connMu.Unlock()
 		a.connecting.Add(1)
 		go func() {
 			defer a.connecting.Done()
@@ -173,8 +200,14 @@ func (a *application) lost(reason, note string) {
 				log.Printf("disconnect: %v", err)
 			}
 			a.connMu.Lock()
+			defer a.connMu.Unlock()
+			next := a.pending
+			a.pending = nil
+			if next != nil && a.ctx.Err() == nil {
+				a.beginConnect(*next)
+				return
+			}
 			a.connPhase, a.connErr, a.connNote = connFailed, reason, note
-			a.connMu.Unlock()
 		}()
 	})
 }
@@ -222,6 +255,17 @@ func (a *application) setConn(phase int, err string) {
 	a.connMu.Unlock()
 }
 
+// refuseAddress shows what is wrong with an address on the connect screen. A
+// connection that is still being closed goes on closing.
+func (a *application) refuseAddress(err error) {
+	a.connMu.Lock()
+	defer a.connMu.Unlock()
+	if a.connPhase != connClosing {
+		a.connPhase = connFailed
+	}
+	a.connErr = err.Error()
+}
+
 func runApplication() (retErr error) {
 	switch *flagControlScheme {
 	case "auto", "keyboard", "gamepad", "joystick":
@@ -253,6 +297,13 @@ func runApplication() (retErr error) {
 		a.events.Dir = dir
 	} else {
 		log.Printf("events are not saved: %v", err)
+	}
+	a.rec.onEnd = func(path string, err error) {
+		if err != nil {
+			a.notices.add(err.Error(), noticeBad)
+			return
+		}
+		a.notices.add("Recording saved: "+path, noticeGood)
 	}
 	defer func() {
 		cancel()
@@ -288,7 +339,8 @@ func runApplication() (retErr error) {
 		if t.Host == "" {
 			return fmt.Errorf("no robot address: pass -host <ip> once and it will be remembered")
 		}
-		if err := a.connect(t); err != nil {
+		// Quitting while it connects is a normal exit.
+		if err := a.connect(t); err != nil && !(ctx.Err() != nil && errors.Is(err, context.Canceled)) {
 			return err
 		}
 		<-ctx.Done()
@@ -301,16 +353,38 @@ func runApplication() (retErr error) {
 }
 
 // startConnect connects in the background so the window stays responsive.
+// While an old connection is being closed it only remembers the robot; the
+// connection to the last one given starts right after that.
 func (a *application) startConnect(t target) {
 	a.connMu.Lock()
+	defer a.connMu.Unlock()
+	if a.connPhase == connClosing {
+		a.pending, a.connErr = &t, a.lostReason
+		return
+	}
+	a.beginConnect(t)
+}
+
+// beginConnect starts a connection. Callers hold a.connMu.
+func (a *application) beginConnect(t target) {
 	a.target = t
 	a.connPhase, a.connErr, a.connNote = connConnecting, "", ""
-	a.connMu.Unlock()
 	a.connecting.Add(1)
 	go func() {
 		defer a.connecting.Done()
 		if err := a.connect(t); err != nil {
 			log.Printf("connect to %s failed: %v", t.Host, err)
+			// The connection can be lost while it is still being set up. Then
+			// lost cleans up and may start the next one, which a second
+			// disconnect here would close.
+			mine := false
+			a.connMu.Lock()
+			once := a.lostOnce
+			a.connMu.Unlock()
+			once.Do(func() { mine = true })
+			if !mine {
+				return
+			}
 			if derr := a.disconnect(); derr != nil {
 				log.Printf("cleanup after failed connect: %v", derr)
 			}
@@ -320,6 +394,11 @@ func (a *application) startConnect(t target) {
 }
 
 func (a *application) connect(t target) error {
+	a.linkMu.Lock()
+	defer a.linkMu.Unlock()
+	a.connMu.Lock()
+	a.lostOnce = &sync.Once{}
+	a.connMu.Unlock()
 	if a.ctx.Err() != nil {
 		return a.ctx.Err()
 	}
@@ -329,7 +408,6 @@ func (a *application) connect(t target) error {
 	a.connMu.Lock()
 	a.connCtx, a.connCancel = connCtx, connCancel
 	a.connMu.Unlock()
-	a.lostOnce = &sync.Once{}
 	a.audio = nil
 	if t.SSH != "" {
 		audio, err := agent.NewSSHAudio(t.SSH)
@@ -360,7 +438,7 @@ func (a *application) connect(t target) error {
 	a.motionMu.Unlock()
 	hooks := docking.Hooks{
 		Prepare: func(ctx context.Context) error {
-			if err := a.control.CheckAutonomy(time.Now()); err != nil {
+			if err := a.checkAutonomy(time.Now()); err != nil {
 				return err
 			}
 			a.unsubscribeOdometry()
@@ -374,6 +452,7 @@ func (a *application) connect(t target) error {
 		Approach:       a.approachDock,
 		Start:          scoutGoHome,
 		Cancel:         a.cancelDockNative,
+		Docked:         func() { a.sensors.tracker.Docked(time.Now()) },
 	}
 	if a.audio != nil {
 		hooks.Probe = a.audio.Power
@@ -396,7 +475,7 @@ func (a *application) connect(t target) error {
 		}
 	}
 	a.sensors.night = -1
-	a.sensors.tracker.Reset(time.Now())
+	a.startMap(time.Now())
 	for _, conf := range append([]goroslib.SubscriberConf{
 		{Node: node, Topic: "/CoreNode/going_home_status", Callback: func(s *std_msgs.Int32) {
 			if d := a.dockManager(); d != nil {
@@ -411,6 +490,9 @@ func (a *application) connect(t target) error {
 			}
 		}, QueueSize: 8},
 	}, a.sensorSubscriptions(node)...) {
+		if err := connCtx.Err(); err != nil {
+			return err
+		}
 		s, err := goroslib.NewSubscriber(conf)
 		if err != nil {
 			return err
@@ -430,12 +512,13 @@ func (a *application) connect(t target) error {
 		}
 	}()
 	go a.watchMaster(connCtx)
+	if err := a.reportReady(connCtx); err != nil {
+		return err
+	}
 	log.Printf("ScoutDeck connected to ROS master %s; video=%s", t.ROS, *flagStream)
 	if *flagVoice && a.voice.State() == "" {
 		defer a.toggleVoice()
 	}
-	a.setConn(connReady, "")
-	a.ready.Store(true)
 	go a.watchAutoDock(connCtx)
 	go a.watchGuard(connCtx)
 	go a.watchPatrols(connCtx)
@@ -453,6 +536,22 @@ func (a *application) connect(t target) error {
 			log.Printf("could not save robot address: %v", err)
 		}
 	}
+	return nil
+}
+
+// reportReady opens the connection for use, unless it was lost or is being
+// closed already.
+func (a *application) reportReady(ctx context.Context) error {
+	a.connMu.Lock()
+	defer a.connMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a.connPhase == connClosing {
+		return context.Canceled
+	}
+	a.connPhase, a.connErr = connReady, ""
+	a.ready.Store(true)
 	return nil
 }
 
@@ -494,6 +593,7 @@ func (a *application) startAPI() error {
 		}
 		return d.WhileIdle(func() error { return a.control.Drive(m, ttl, time.Now()) })
 	}
+	api.WebDrive = a.webDrive
 	api.Record = (&agent.Microphone{Media: media}).Record
 	api.Play = func(ctx context.Context, wav []byte) error {
 		if a.audio == nil {
@@ -558,17 +658,26 @@ func (a *application) disconnect() error {
 	if connCancel != nil {
 		connCancel()
 	}
+	// A connect that is still running gives up now. It must be through before
+	// its parts are closed, and the next one starts only after that.
+	a.linkMu.Lock()
+	defer a.linkMu.Unlock()
+	a.ready.Store(false)
 	// Wait for any in-flight Move/Patrol/startDock entering under opMu to
 	// observe !ready / cancelled connCtx before tearing down docking or ROS.
 	a.opMu.Lock()
 	a.opMu.Unlock()
 	a.act.stop()
 	a.opWG.Wait()
-	a.closeObjectDetector()
-	a.unsubscribeOdometry()
+	// Closing one subscriber or publisher takes up to 10 s if the robot is
+	// unreachable, so close those that belong together at the same time.
+	inParallel(a.closeObjectDetector, a.unsubscribeOdometry)
 	if a.rec.status().Active {
-		if path, err := a.rec.Stop(); err == nil {
+		path, err := a.rec.stopForExit() // logs the result
+		if err == nil {
 			a.notices.add("Recording saved: "+path, noticeGood)
+		} else if !errors.Is(err, errNotRecording) {
+			a.notices.add(err.Error(), noticeBad)
 		}
 	}
 	if d := a.dockManager(); d != nil && d.Active() {
@@ -590,9 +699,11 @@ func (a *application) disconnect() error {
 	if dec := h264DecPtr.Swap(nil); dec != nil {
 		dec.Close()
 	}
+	var closing []func()
 	for _, s := range a.subs {
-		_ = s.Close()
+		closing = append(closing, func() { _ = s.Close() })
 	}
+	inParallel(closing...)
 	a.subs = nil
 	h264DumpMu.Lock()
 	if h264DumpFile != nil {
@@ -604,12 +715,13 @@ func (a *application) disconnect() error {
 	pub, cancelDetect := a.pub, a.cancelDetect
 	a.pub, a.cancelDetect = nil, nil
 	a.motionMu.Unlock()
-	if pub != nil {
-		_ = pub.Close()
+	closing = nil
+	for _, p := range []*goroslib.Publisher{pub, cancelDetect} {
+		if p != nil {
+			closing = append(closing, func() { _ = p.Close() })
+		}
 	}
-	if cancelDetect != nil {
-		_ = cancelDetect.Close()
-	}
+	inParallel(closing...)
 	nodeMu.Lock()
 	node := n
 	n = nil
@@ -621,10 +733,25 @@ func (a *application) disconnect() error {
 	return retErr
 }
 
+// inParallel runs the functions at the same time and waits for all of them.
+func inParallel(fns ...func()) {
+	var wg sync.WaitGroup
+	for _, fn := range fns {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
+	}
+	wg.Wait()
+}
+
 func (a *application) publish(m control.Motion) error {
 	a.motionMu.Lock()
 	defer a.motionMu.Unlock()
-	if o := a.control.Sending(); o == "manual" || o == "manual-stop" {
+	// applyInput and stopAll record a pressed Stop. A "manual-stop" here can
+	// also come from losing focus or a controller, which is nobody's action.
+	if a.control.Sending() == "manual" {
 		a.humanAt.Store(time.Now().UnixNano())
 	}
 	d := a.dockManager()
@@ -655,7 +782,7 @@ func (a *application) publish(m control.Motion) error {
 	if intent, ok := a.act.intent(); ok && m != (control.Motion{}) {
 		rec = intent
 	}
-	a.routes.sample(rec, a.sensors.tracker.Pose(), now)
+	a.routes.sample(rec, m, a.sensors.tracker.Travel(), now)
 	return a.publishRaw(m)
 }
 
@@ -712,6 +839,12 @@ func (a *application) action(parent context.Context, name string, value int) err
 	}
 }
 
+// startOfDay returns local midnight, for counts of today's events.
+func startOfDay(t time.Time) time.Time {
+	y, m, d := t.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, t.Location())
+}
+
 func (a *application) status() any {
 	batteryMu.RLock()
 	battery := map[string]any{"percent": batteryPercent, "charge_state": batteryChargeState, "observed_at": batteryAt}
@@ -739,7 +872,7 @@ func (a *application) status() any {
 	autoDock := map[string]any{"enabled": ad.Enabled, "threshold": ad.Threshold, "countdown_seconds": a.autoDockCountdown()}
 	now := time.Now()
 	g := a.guardSettings()
-	guard := map[string]any{"armed": g.Armed, "sensitivity": g.Sensitivity, "notify": g.Notify, "objects": g.Objects, "events_today": len(a.events.List(0, now.Truncate(24*time.Hour)))}
+	guard := map[string]any{"armed": g.Armed, "sensitivity": g.Sensitivity, "notify": g.Notify, "objects": g.Objects, "events_today": len(a.events.List(0, startOfDay(now)))}
 	if last := a.events.List(1, time.Time{}); len(last) > 0 {
 		guard["last_event"] = last[0]
 	}
@@ -747,6 +880,9 @@ func (a *application) status() any {
 	routeRec := map[string]any{"active": routeName != ""}
 	if routeName != "" {
 		routeRec["name"], routeRec["steps"], routeRec["seconds"] = routeName, routeSteps, routeFor.Seconds()
+	}
+	if name := a.routes.unsavedRoute(); name != "" {
+		routeRec["unsaved"] = name
 	}
 	var detections []map[string]any
 	for _, d := range a.sensors.detections(now) {
@@ -758,7 +894,7 @@ func (a *application) status() any {
 	return map[string]any{"robot": robot, "auto_dock": autoDock, "control": ctrl, "docking": dock, "battery": battery,
 		"camera":    map[string]any{"available": len(f.Data) > 0 && time.Since(f.At) < 3*time.Second, "observed_at": f.At},
 		"sensors":   a.sensorStatus(now),
-		"activity":  a.act.snapshot(a.sensors.tracker.Pose()),
+		"activity":  a.act.snapshot(a.sensors.tracker.Travel()),
 		"recording": a.rec.status(), "guard": guard, "route_recording": routeRec, "detections": detections,
 		"capabilities": map[string]any{"drive": true, "move": true, "turn": true, "screenshot": true, "video": "mjpeg", "microphone": "aac", "ssh_audio": *flagSSH != "", "light": true, "dock": *flagSSH != "",
 			"record": true, "routes": true, "guard": true, "camera_settings": true, "say": *flagSSH != ""},
@@ -802,6 +938,7 @@ func (a *application) watchDockOrigin(ctx context.Context) {
 				decided = true // no fresh reading: don't guess
 			}
 		}
+		a.mapStartsAtDock(time.Now()) // take in the battery report before the robot drives off
 		op := d.Snapshot()
 		if op.Active && op.State != "approaching" {
 			// See subscribeOdometry. Positions are unknown while the firmware
@@ -834,10 +971,9 @@ func (a *application) watchDockOrigin(ctx context.Context) {
 		switch op.State {
 		case "charging":
 			retried = false
-			if a.act.snapshot(motion.Pose{}).Kind == "" {
-				a.sensors.tracker.Reset(time.Now())
-			}
-			a.setOriginAtDock(true)
+			// A script may have started a move or patrol by now. That does not
+			// matter: those are measured apart from the map.
+			a.startMapAtDock(time.Now())
 			a.logEvent("dock", "Docked and charging", false)
 		case "failed", "timed_out", "cancelled":
 			if op.State == "cancelled" && crashed != op.ID {
@@ -913,6 +1049,7 @@ func runInputTest(a *application) error {
 
 // sensorStatus adds the map origin to the sensor readings.
 func (a *application) sensorStatus(now time.Time) map[string]any {
+	a.mapStartsAtDock(now) // take in the battery report that this status shows
 	out := a.sensors.status(now)
 	out["map_origin"] = "start"
 	if a.originAtDock() {

@@ -70,6 +70,7 @@ type Game struct {
 	inputStatus manual.Result
 	inputTest   bool
 	lastStop    bool
+	lastHuman   bool // someone was stopping or driving in the last frame
 	unfocused   bool
 	showHelp    bool
 	host        textField // connect screen address
@@ -158,12 +159,18 @@ func (g *Game) Update() error {
 			}
 		}
 	}
+	if g.menu.page != menuClosed && !g.inputTest && g.stopPressed() {
+		g.stopNow()
+	}
 	if g.menu.update(g) {
 		g.holdInput = true
 		return nil
 	}
 	if g.holdInput {
 		if ebiten.IsKeyPressed(ebiten.KeyEscape) || ebiten.IsKeyPressed(ebiten.KeyEnter) || ebiten.IsKeyPressed(ebiten.KeyM) || ebiten.IsKeyPressed(ebiten.KeyY) {
+			if !g.inputTest && g.stopPressed() {
+				g.stopNow()
+			}
 			return nil
 		}
 		g.holdInput = false
@@ -209,10 +216,43 @@ func (g *Game) Update() error {
 	return nil
 }
 
-func (g *Game) cancelDock() {
-	if !g.app.dockingActive() {
-		return
+// stopPressed reports a new press of Stop while the Robot menu has the
+// keyboard. Only Stop is read: speed, driving and other buttons stay off there.
+func (g *Game) stopPressed() bool {
+	if !ebiten.IsFocused() {
+		return false
 	}
+	if !g.menu.typing() && inpututil.IsKeyJustPressed(ebiten.KeyX) {
+		return true
+	}
+	var pads []manual.Pad
+	for _, id := range ebiten.AppendGamepadIDs(nil) {
+		pads = append(pads, manual.Pad{ID: int(id), Standard: ebiten.IsStandardGamepadLayoutAvailable(id)})
+	}
+	n, ok := g.input.Selected(pads) // none in keyboard-only mode
+	if !ok {
+		return false
+	}
+	id := ebiten.GamepadID(n)
+	const lb, rb = ebiten.StandardGamepadButtonFrontTopLeft, ebiten.StandardGamepadButtonFrontTopRight
+	return inpututil.IsStandardGamepadButtonJustPressed(id, ebiten.StandardGamepadButtonRightRight) ||
+		ebiten.IsStandardGamepadButtonPressed(id, lb) && ebiten.IsStandardGamepadButtonPressed(id, rb) &&
+			(inpututil.IsStandardGamepadButtonJustPressed(id, lb) || inpututil.IsStandardGamepadButtonJustPressed(id, rb))
+}
+
+// stopNow stops everything the robot is doing: moves, patrols and docking.
+func (g *Game) stopNow() {
+	g.app.takeOver(computerTakeover)
+	g.stopAll()
+}
+
+func (g *Game) cancelDock() {
+	if g.app.dockingActive() {
+		g.stopAll()
+	}
+}
+
+func (g *Game) stopAll() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -224,13 +264,20 @@ func (g *Game) cancelDock() {
 
 // Losing focus revokes human input once; an unfocused window does not hold an
 // artificial stop button forever and prevent explicitly requested agent control.
+// It ends neither docking nor a running move or patrol (see focusPause).
 func (g *Game) applyInput(frame manual.Frame) manual.Result {
 	result := g.input.Update(frame)
 	wasUnfocused := g.unfocused
 	g.unfocused = !frame.Focused
-	if result.Stop && (!g.lastStop || frame.Focused && wasUnfocused) {
-		g.cancelDock()
+	if frame.Focused && result.Stop {
+		g.app.focusLostAt.Store(0)
+		if !g.lastStop || wasUnfocused {
+			g.cancelDock()
+		}
+	} else if !frame.Focused && !wasUnfocused && !g.lastHuman {
+		g.app.focusLostAt.Store(time.Now().UnixNano())
 	}
+	g.lastHuman = result.Human
 	g.lastStop = result.Stop
 	stop := result.Stop
 	if !frame.Focused && wasUnfocused {
@@ -241,6 +288,15 @@ func (g *Game) applyInput(frame manual.Frame) manual.Result {
 		motion = control.Motion{}
 	}
 	g.app.control.Manual(motion, stop, time.Now())
+	if result.Human {
+		g.app.focusLostAt.Store(0)
+		g.app.humanAt.Store(time.Now().UnixNano())
+	}
+	// A tap can be shorter than a control tick, so end a move or patrol here
+	// instead of waiting for its next command to be refused.
+	if result.StopHeld || result.Motion != (control.Motion{}) {
+		g.app.takeOver(computerTakeover)
+	}
 	return result
 }
 
@@ -277,7 +333,7 @@ func (g *Game) updateConnect() error {
 	case pressed(ebiten.KeyEnter, ebiten.KeyNumpadEnter):
 		host := strings.TrimSpace(g.host.text)
 		if err := validHost(host); err != nil {
-			g.app.setConn(connFailed, err.Error())
+			g.app.refuseAddress(err)
 			return nil
 		}
 		set := false

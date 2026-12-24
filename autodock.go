@@ -140,6 +140,21 @@ func (a *application) autoDockCountdown() int {
 	return max(1, int(time.Until(a.autoDock.state.DueAt).Seconds()+0.99))
 }
 
+// autoDockDriving reports whether someone is driving or pressed Stop, given
+// the owner of the controls. Callers hold a.autoDock.mu.
+func (a *application) autoDockDriving(owner string) bool {
+	if owner == "manual" || owner == "agent" {
+		return true
+	}
+	due := a.autoDock.state.DueAt
+	if due.IsZero() {
+		return owner == "manual-stop"
+	}
+	// A short Stop can fall between two samples: look for any since the
+	// countdown began.
+	return time.Unix(0, a.humanAt.Load()).After(due.Add(-autoDockWarning))
+}
+
 func (a *application) watchAutoDock(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
@@ -157,10 +172,10 @@ func (a *application) watchAutoDock(ctx context.Context) {
 		in := autoDockInput{
 			Enabled: cfg.Enabled, Threshold: cfg.Threshold, Percent: pct, ChargeState: charge, BatteryAt: at,
 			CanDock: a.ready.Load() && a.audio != nil, Docking: a.dockingActive(),
-			Driving: ctrl.Owner == "manual" || ctrl.Owner == "manual-stop" || ctrl.Owner == "agent",
-			Now:     time.Now(),
+			Now: time.Now(),
 		}
 		a.autoDock.mu.Lock()
+		in.Driving = a.autoDockDriving(ctrl.Owner)
 		action := decideAutoDock(in, &a.autoDock.state)
 		attempt := a.autoDock.state.Attempts
 		a.autoDock.mu.Unlock()

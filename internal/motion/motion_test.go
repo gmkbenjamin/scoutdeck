@@ -270,3 +270,203 @@ func TestRangeFilterIgnoresOneStrayCloseReading(t *testing.T) {
 		t.Fatalf("two close readings must count at once: %v", out.Meters)
 	}
 }
+
+func TestResetKeepsTravelAndDock(t *testing.T) {
+	near := func(what string, p Pose, x, y, yaw float64) {
+		t.Helper()
+		if math.Hypot(p.X-x, p.Y-y) > 0.05 || math.Abs(wrap(p.Yaw-yaw)) > 0.03 {
+			t.Fatalf("%s: %+v, want %.2f %.2f %.2f", what, p, x, y, yaw)
+		}
+	}
+	s := &sim{tr: &Tracker{}, now: time.Unix(1000, 0)}
+	s.tr.Reset(s.now)
+	s.tr.DockAtOrigin()
+	s.run(control.Motion{Y: 0.2}, 5*time.Second, true)
+	s.run(control.Motion{Z: math.Pi / 2}, time.Second, true)
+	s.tr.Reset(s.now)
+	if p := s.tr.Pose(); p != (Pose{Source: p.Source, At: s.now}) || s.tr.OriginAtDock() {
+		t.Fatalf("after the reset: %+v", p)
+	}
+	s.run(control.Motion{Y: 0.2}, 2*time.Second, true)
+	p := s.tr.Pose()
+	near("on the map", p, 0.4, 0, 0)
+	if math.Abs(p.Odometer-0.4) > 0.05 {
+		t.Fatalf("odometer: %+v", p)
+	}
+	trail := s.tr.Trail()
+	if end := trail[len(trail)-1]; trail[0] != (Point{}) || math.Hypot(end.X-p.X, end.Y-p.Y) > 0.06 {
+		t.Fatalf("trail: %+v", trail)
+	}
+	d, ok := s.tr.FromDock()
+	near("from the dock", d, 1, 0.4, math.Pi/2)
+	if m, _ := s.tr.DockOnMap(); !ok || math.Hypot(m.X, m.Y-1) > 0.05 {
+		t.Fatalf("dock on the map: %+v %v", m, ok)
+	}
+
+	// Docking verified here; the robot drives on before the map is reset.
+	s.tr.Docked(s.now)
+	s.run(control.Motion{Y: 0.2}, time.Second, true)
+	s.tr.ResetToDocked(s.now)
+	near("since docking", s.tr.Pose(), 0.2, 0, 0)
+	if !s.tr.OriginAtDock() {
+		t.Fatal("origin is not the dock")
+	}
+}
+
+func TestTrackerSurvivesBadOdometry(t *testing.T) {
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		s := &sim{tr: &Tracker{}, now: time.Unix(1000, 0)}
+		s.tr.Reset(s.now)
+		s.tr.DockAtOrigin()
+		s.run(control.Motion{Y: 0.2}, time.Second, true)
+		s.tr.Odometry(bad, 0, s.now)
+		s.tr.Odometry(0, bad, s.now)
+		s.run(control.Motion{Y: 0.2}, time.Second, true)
+		if p, ok := s.tr.FromDock(); !ok || math.Abs(p.X-0.4) > 0.03 || p.Source != "odometry" {
+			t.Fatalf("after %v: %+v", bad, p)
+		}
+		s.tr.Reset(s.now)
+		if p := s.tr.Pose(); p != (Pose{Source: p.Source, At: s.now}) {
+			t.Fatalf("reset after %v: %+v", bad, p)
+		}
+	}
+
+	// Should the estimate be lost all the same, a reset brings it back.
+	for _, docked := range []bool{false, true} {
+		s := &sim{tr: &Tracker{}, now: time.Unix(1000, 0)}
+		s.tr.Reset(s.now)
+		s.tr.DockAtOrigin()
+		s.tr.mu.Lock()
+		s.tr.pose.X = math.NaN()
+		s.tr.mu.Unlock()
+		if docked {
+			s.tr.Docked(s.now)
+			s.tr.ResetToDocked(s.now)
+		} else {
+			s.tr.Reset(s.now)
+		}
+		s.run(control.Motion{Y: 0.2}, time.Second, true)
+		if p, ok := s.tr.FromDock(); ok != docked || docked && math.Abs(p.X-0.2) > 0.03 {
+			t.Fatalf("docked=%v: dock %v %+v", docked, ok, p)
+		}
+		if p := s.tr.Pose(); math.Abs(p.X-0.2) > 0.03 {
+			t.Fatalf("docked=%v: %+v", docked, p)
+		}
+	}
+}
+
+func TestResetAfterHugeOdometry(t *testing.T) {
+	for _, bad := range []float64{1e308, -1e18, 1e13, 1e9} {
+		s := &sim{tr: &Tracker{}, now: time.Unix(1000, 0)}
+		s.tr.Reset(s.now)
+		s.run(control.Motion{Y: 0.2}, time.Second, true)
+		s.tr.Odometry(bad, 0, s.now)
+		s.run(control.Motion{Y: 0.2}, time.Second, true)
+		s.tr.Reset(s.now)
+		start := s.tr.Travel().Odometer
+		s.run(control.Motion{Y: 0.2}, time.Second, true)
+		if p, d := s.tr.Pose(), s.tr.Travel().Odometer-start; math.Abs(p.X-0.2) > 0.03 || math.Abs(d-0.2) > 0.03 {
+			t.Fatalf("after %g: %+v, travelled %v", bad, p, d)
+		}
+	}
+}
+
+func TestAwayAtIgnoresBackingUp(t *testing.T) {
+	for _, c := range []struct {
+		m    control.Motion
+		away bool
+	}{
+		{control.Motion{}, false},
+		{control.Motion{Y: -0.3}, false},
+		{control.Motion{Y: -0.3, X: 0.015}, false},
+		{control.Motion{Y: -0.3, Z: -0.05}, false},
+		{control.Motion{Y: -0.15, Z: 0.6}, false}, // the most a Mover steers
+		{control.Motion{Y: -MinSpeed, Z: 0.1}, false},
+		{control.Motion{Y: -MinSpeed, Z: 0.25}, false}, // a Mover close to its target
+		{control.Motion{Y: -MinSpeed, Z: -0.6}, false},
+		{control.Motion{Y: 0.1}, true},
+		{control.Motion{X: 0.1}, true},
+		{control.Motion{Z: 0.1}, true},
+		{control.Motion{Y: -0.02, X: 0.2}, true},
+		{control.Motion{Y: -0.02, Z: 0.5}, true},
+		{control.Motion{Y: -0.2, Z: 1.8}, true},
+	} {
+		tr, now := &Tracker{}, time.Unix(1000, 0)
+		tr.Command(c.m, now)
+		tr.Command(control.Motion{}, now.Add(time.Second))
+		if got := !tr.AwayAt().IsZero(); got != c.away {
+			t.Errorf("%+v: away %v", c.m, got)
+		}
+	}
+}
+
+func TestResetDuringMoveAndRecording(t *testing.T) {
+	s := &sim{tr: &Tracker{}, now: time.Unix(1000, 0)}
+	s.tr.Reset(s.now)
+	s.run(control.Motion{Y: 0.01}, 300*time.Millisecond, true)
+	s.run(control.Motion{Z: 1}, time.Second, true)
+	g := Goal{Kind: Drive, Target: 0.5}
+	_ = g.Validate()
+	m, driven, reset := NewMover(g, s.tr.Travel(), s.now), 0.0, false
+	var rec Recorder
+	for i := 0; i < 200; i++ {
+		cmd, done := m.Step(s.tr.Travel(), Range{Meters: math.Inf(1), At: s.now}, s.now)
+		rec.Sample(control.Motion{Y: cmd.Y}, s.tr.Travel(), s.now)
+		if done {
+			break
+		}
+		s.run(cmd, 100*time.Millisecond, true)
+		if driven += cmd.Y * 0.1; driven > 0.2 && !reset {
+			s.tr.Reset(s.now)
+			reset = true
+		}
+	}
+	if r := m.Result(); !reset || !r.Completed || math.Abs(driven-0.5) > 0.06 {
+		t.Fatalf("drove %.2f m: %+v", driven, r)
+	}
+	r, err := rec.Finish("r", s.tr.Travel(), s.now)
+	if err != nil || len(r.Steps) != 1 || math.Abs(r.Distance-0.5) > 0.06 {
+		t.Fatalf("recorded %+v, %v", r, err)
+	}
+}
+
+func TestStraightStepReplaysCommandedDistanceByTime(t *testing.T) {
+	record := func(sent func(i int) control.Motion) Step {
+		var rec Recorder
+		now := time.Unix(0, 0)
+		for i := 0; i < 60; i++ {
+			m := control.Motion{Y: 0.1}
+			if i < 10 {
+				m.Y = 0.3
+			}
+			s := m
+			if sent != nil {
+				s = sent(i)
+			}
+			rec.SampleSent(m, s, Pose{}, now)
+			now = now.Add(100 * time.Millisecond)
+		}
+		r, err := rec.Finish("r", Pose{X: 0.81}, now)
+		if err != nil || len(r.Steps) != 1 {
+			t.Fatalf("%+v %v", r, err)
+		}
+		return r.Steps[0]
+	}
+	s := record(nil)
+	if g, m, secs := s.Plan(false); g != nil || m.Y != 0.3 || math.Abs(s.Commanded-0.8) > 1e-6 || math.Abs(secs*m.Y-0.8) > 1e-6 {
+		t.Fatalf("%+v: %v s", s, secs)
+	}
+	if s := record(func(int) control.Motion { return control.Motion{Y: 0.05} }); math.Abs(s.Commanded-0.3) > 1e-6 {
+		t.Fatalf("not what was sent: %+v", s)
+	}
+	// Older routes, constant speeds and tiny steps keep the recorded time.
+	for _, s := range []Step{
+		{Motion: control.Motion{Y: 0.3}, Seconds: 6, Distance: 0.81},
+		{Motion: control.Motion{X: -0.1}, Seconds: 6, Distance: 0.54, Commanded: 0.6},
+		{Motion: control.Motion{Y: 0.3}, Seconds: 6, Distance: 0.02, Commanded: 0.8},
+	} {
+		if _, _, secs := s.Plan(false); math.Abs(secs-6) > 1e-6 {
+			t.Fatalf("%+v: %v s", s, secs)
+		}
+	}
+}

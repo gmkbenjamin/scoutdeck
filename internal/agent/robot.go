@@ -58,26 +58,61 @@ func (a *SSHAudio) ResetSettings(parent context.Context) error {
 // the robot is not associated with an IPv4 address after WiFiRevertAfter, the
 // watchdog restores the previous file (or removes it, which means hotspot
 // mode) and reboots, so a mistyped password cannot strand the robot.
+//
+// wifi.scout-staged tells a second attempt whether the first one ever took
+// effect: line 1 is the network the robot was on when it was staged, as
+// wpa_cli prints it, and line 2 the checksum of the staged file. If the robot
+// is still on that network and the file is unchanged, the staged credentials
+// were never used, so the older backup stays the one to go back to. The same
+// holds after a watchdog that found the robot still on its old network.
 const stageWiFiScript = `set -e
 C=/var/roller_eye/config
-rm -f $C/wifi.scout-prev $C/wifi.scout-tmp
-if [ -f $C/wifi ]; then cp -p $C/wifi $C/wifi.scout-prev; fi
+S=$C/wifi.scout-staged
+net() {
+	s=$(wpa_cli -i wlan0 status 2>/dev/null </dev/null) || return 0
+	printf '%s\n' "$s" | grep -q "^wpa_state=COMPLETED" || return 0
+	ip -4 addr show wlan0 </dev/null | grep -q "inet " || return 0
+	printf '%s\n' "$s" | grep -m1 "^ssid=" || true
+}
+now=$(net)
+keep=
+if [ -n "$now" ] && [ -f $S ] && [ -f $C/wifi ] && [ "$now" = "$(sed -n 1p $S)" ]; then
+	sum=$(cksum < $C/wifi) || sum=
+	if [ -n "$sum" ] && [ "$sum" = "$(sed -n 2p $S)" ]; then
+		if [ -f $C/wifi.scout-prev ]; then
+			if [ "$(sed -n 1p $C/wifi)" != "$(sed -n 1p $C/wifi.scout-prev)" ]; then keep=1; fi
+		else
+			case "$now" in ssid=robot-scout-*) keep=1;; esac
+		fi
+	fi
+fi
+rm -f $C/wifi.scout-tmp
+if [ -z "$keep" ]; then
+	rm -f $C/wifi.scout-prev
+	if [ -f $C/wifi ]; then cp -p $C/wifi $C/wifi.scout-prev; fi
+fi
 cat > $C/wifi.scout-tmp
 chmod 644 $C/wifi.scout-tmp
+{ printf '%s\n' "$now"; cksum < $C/wifi.scout-tmp || true; } > $S
 mv -f $C/wifi.scout-tmp $C/wifi
 sync
 P=/tmp/scout-wifi-watchdog.pid
 if [ -f $P ]; then kill "$(cat $P)" 2>/dev/null || true; fi
 setsid sh -c '
 C=/var/roller_eye/config
+S=$C/wifi.scout-staged
 echo $$ > /tmp/scout-wifi-watchdog.pid
 sleep 180
 rm -f /tmp/scout-wifi-watchdog.pid
-if wpa_cli -i wlan0 status 2>/dev/null | grep -q "^wpa_state=COMPLETED" && ip -4 addr show wlan0 | grep -q "inet "; then
-	rm -f $C/wifi.scout-prev
+s=$(wpa_cli -i wlan0 status 2>/dev/null)
+if printf "%s\n" "$s" | grep -q "^wpa_state=COMPLETED" && ip -4 addr show wlan0 | grep -q "inet "; then
+	old=$(sed -n 1p $S 2>/dev/null)
+	if [ -n "$old" ] && [ "$(printf "%s\n" "$s" | grep -m1 "^ssid=")" = "$old" ]; then exit 0; fi
+	rm -f $C/wifi.scout-prev $S
 	exit 0
 fi
 if [ -f $C/wifi.scout-prev ]; then mv -f $C/wifi.scout-prev $C/wifi; else rm -f $C/wifi; fi
+rm -f $S
 sync
 reboot
 ' scout-wifi-watchdog </dev/null >/dev/null 2>&1 &

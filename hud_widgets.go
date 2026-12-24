@@ -238,10 +238,20 @@ func (h *hud) drawMiniMap(screen *ebiten.Image, g *Game, w float64, now time.Tim
 		a := uint8(50 + 170*float64(i)/float64(len(trail)))
 		h.line(screen, x0, y0, x1, y1, 2.5, withAlpha(colAccent, a))
 	}
-	// Dock at the origin.
-	if dx, dy := toScreen(0, 0); inside(dx, dy) {
-		h.fill(screen, dx-7, dy-7, 14, 14, withAlpha(colGood, 200))
-		h.text(screen, "DOCK", 11, true, dx, dy+16, colGood, text.AlignCenter)
+	// The origin: the dock, or wherever tracking started.
+	mark := func(px, py float64, label string) {
+		if dx, dy := toScreen(px, py); inside(dx, dy) {
+			h.fill(screen, dx-7, dy-7, 14, 14, withAlpha(colGood, 200))
+			h.text(screen, label, 11, true, dx, dy+16, colGood, text.AlignCenter)
+		}
+	}
+	if g.app.mapStartsAtDock(now) {
+		mark(0, 0, "DOCK")
+	} else {
+		mark(0, 0, "START")
+		if d, ok := g.app.sensors.tracker.DockOnMap(); ok {
+			mark(d.X, d.Y, "DOCK") // a reset moved the origin away from it
+		}
 	}
 	// Robot.
 	var p vector.Path
@@ -401,7 +411,7 @@ func (h *hud) drawEventFeed(screen *ebiten.Image, g *Game, w, top float64, now t
 // ---------- Activity (move / patrol / route recording) ----------
 
 func (h *hud) drawActivity(screen *ebiten.Image, g *Game, w float64, now time.Time, y float64) bool {
-	st := g.app.act.snapshot(g.app.sensors.tracker.Pose())
+	st := g.app.act.snapshot(g.app.sensors.tracker.Travel())
 	routeName, steps, recFor := g.app.routes.recordingRoute()
 	pw := 560.0
 	x := (w - pw) / 2
