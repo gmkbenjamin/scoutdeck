@@ -3,6 +3,8 @@ package web
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -100,5 +102,56 @@ func TestOneTimeCodePairsOnceAndExpires(t *testing.T) {
 	}
 	if c := post("long-secret-token-0123456789abcdef"); c != 204 {
 		t.Fatal("full token stopped working", c)
+	}
+}
+
+// Runs the page's keyboard section in Node with a stub page around it.
+func TestReleasingCmdReleasesTheDrivingKeys(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("needs node")
+	}
+	page, err := os.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, keys, ok := strings.Cut(string(page), "// ---------- Keyboard ----------")
+	keys, _, end := strings.Cut(keys, "// ---------- Gamepad")
+	if !ok || !end {
+		t.Fatal("app.js has no keyboard section")
+	}
+	const run = `
+const page = (platform) => {
+  const on = {}, state = { keys: new Set() }, talk = { active: false };
+  const talkStart = () => { talk.active = talk.byKey = true; talk.started = Date.now(); }, talkStop = () => { talk.active = false; };
+  const none = () => {}, El = class {};
+  new Function("window", "navigator", "setInterval", "HTMLInputElement", "HTMLSelectElement", "state", "talk", "talkStart", "talkStop", "TALK_LIMIT", "$",
+    "stopAll", "toggleDock", "snapshot", "toggleRec", "toggleGuard", "setSpeed", "light", process.env.KEYS)(
+    { addEventListener: (type, f) => { on[type] = f; } }, { platform }, none, El, El, state, talk, talkStart, talkStop, 1e9, () => ({ hidden: true }),
+    none, none, none, none, none, none, none);
+  const send = (type) => (key, more) => on[type]({ key, timeStamp: 0, preventDefault: none, ...more });
+  return { down: send("keydown"), up: send("keyup"), talk, driving: () => [...state.keys].join(" ") };
+};
+const is = (what, got, want) => { if (got !== want) { console.log(what + ": got '" + got + "', want '" + want + "'"); process.exitCode = 1; } };
+
+const mac = page("MacIntel");
+mac.down("w"); mac.down("ArrowLeft"); mac.down("t"); mac.down("Meta", { metaKey: true });
+is("Cmd is down", mac.driving(), "w arrowleft");
+mac.up("Meta");
+is("Cmd was released", mac.driving(), "");
+is("talking goes on", mac.talk.active, true);
+mac.down("w", { repeat: true });
+is("still held, so it repeats", mac.driving(), "w");
+mac.up("w");
+is("released", mac.driving(), "");
+
+const pc = page("Win32");
+pc.down("w"); pc.down("Meta", { metaKey: true }); pc.up("Meta");
+is("not a Mac", pc.driving(), "w");
+`
+	cmd := exec.Command(node, "-e", run)
+	cmd.Env = append(os.Environ(), "KEYS="+keys)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
 	}
 }

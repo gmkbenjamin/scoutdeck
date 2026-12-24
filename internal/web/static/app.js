@@ -444,8 +444,9 @@ $("unpairBtn").addEventListener("click", async () => {
 // ---------- Keyboard ----------
 const DRIVE_KEYS = new Set(["w", "a", "s", "d", "q", "e", "arrowup", "arrowdown", "arrowleft", "arrowright"]);
 
-// macOS browsers send no keyup for a key released while Cmd is down. The key was
-// released for certain only if it was repeating under Cmd and the repeats stopped.
+// macOS browsers send no keyup for a key released while Cmd is down. While Cmd is
+// still down, the key was released for certain only if it was repeating under Cmd
+// and the repeats stopped. When Cmd comes up, no driving key counts as held.
 const APPLE = /mac|iphone|ipad/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "");
 const held = new Map(); // held key -> { last, gap, repeat, cmdRepeats, quiet }, times in ms
 function hold(k) {
@@ -495,6 +496,8 @@ window.addEventListener("keyup", (e) => {
   const k = e.key.toLowerCase();
   state.keys.delete(k);
   held.delete(k);
+  // One that is still down drives again with its next repeat, or when pressed again.
+  if (APPLE && k === "meta") DRIVE_KEYS.forEach((d) => { state.keys.delete(d); held.delete(d); });
   if (k === "t") talkStop();
 });
 

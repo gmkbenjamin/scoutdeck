@@ -67,7 +67,7 @@ and `/v1/events` (with its snapshots) still answer.
 | GET | `/v1/routes` | Saved patrol routes and any route being recorded. `recording.unsaved` (also `route_recording.unsaved` in `/v1/status`) names a recording that could not be saved |
 | POST | `/v1/routes/record` | `{"name":"Downstairs"}` starts recording a route from manual driving. The answer has a `note` if 50 routes, the most there can be, are saved already: delete one before saving a new name |
 | POST | `/v1/routes/record/stop` | Saves it (`{"discard":true}` drops it). If saving fails, the route is kept until the app quits: call this again to retry, or with `discard` to drop it and keep the saved route of that name, if there is one. A recording under way always comes first |
-| POST | `/v1/routes/{name}/run` | Starts a patrol (HTTP 202); `/v1/stop` cancels it |
+| POST | `/v1/routes/{name}/run` | Starts a patrol (HTTP 202); `/v1/stop` cancels it. An obstacle ends it (`activity.last.stopped_by` is `obstacle`) when a straight step stays blocked, or a curve is blocked for 3 seconds without a break and has lost at least 25 cm of forward travel |
 | POST/DELETE | `/v1/routes/{name}` | `{"every_minutes":120,"dock_after":true}` schedules it; DELETE removes it |
 | GET | `/v1/health` | Temperature, Wi-Fi signal, battery voltage and 24-hour history, storage, memory, firmware |
 | POST | `/v1/say` | `{"text":"Hello"}` speaks through the robot (macOS voice; needs SSH) |

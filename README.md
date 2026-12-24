@@ -66,7 +66,9 @@ building without the macOS 26 SDK.
   low-battery auto-dock).
 - **Guard mode & patrols:** Motion and on-robot people/pet alerts with
   snapshots (and optional macOS notifications), plus recorded/scheduled patrol
-  routes that return to dock.
+  routes that return to dock. A patrol stops when an obstacle keeps a straight
+  section blocked, or blocks a curve for 3 seconds and costs it at least 25 cm of
+  the way forward.
 - **Voice assistant (`-voice` or `V`):** `scoutdeck-voice` runs on-device speech
   recognition and Apple foundation model tool calling on Apple silicon macOS
   26+, speaking replies via the robot speaker. Supports `--source mac` and
@@ -100,7 +102,9 @@ building without the macOS 26 SDK.
 
 Stop also works while the Robot menu is open; in its text fields `X` types the
 letter, so use the controller there. Switching to another window releases held
-driving keys but does not end docking, a move or a patrol.
+driving keys but does not end docking, a move or a patrol. In a browser on a Mac,
+releasing `Cmd` also releases them, because the browser does not report a key let
+go while `Cmd` was down; press a driving key again to go on.
 
 Run `-input-test` to verify keyboard and gamepad mappings offline (Xbox
 controllers pair over Bluetooth on macOS; use `-c keyboard` or `-c gamepad` to

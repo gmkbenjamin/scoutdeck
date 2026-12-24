@@ -1099,6 +1099,14 @@ func TestFirstPatrolBeforeOdometry(t *testing.T) {
 		return motion.Step{Motion: control.Motion{Y: v}, Seconds: secs, Distance: dist, Commanded: commanded}
 	}
 	curve := motion.Step{Motion: control.Motion{Y: 0.2, Z: 0.5}, Seconds: 2, Distance: 0.3, Turn: 1}
+	arc := func(v, secs float64) motion.Step {
+		return motion.Step{Motion: control.Motion{Y: v, Z: 0.5}, Seconds: secs, Distance: v * secs, Turn: secs / 2}
+	}
+	var shortCurves []motion.Step
+	for range 15 {
+		// The tiny run ahead between two of them is not a gap.
+		shortCurves = append(shortCurves, arc(0.2, 0.3), fwd(0.2, 0.1, 0.02, 0.02))
+	}
 	for _, tc := range []struct {
 		name       string
 		steps      []motion.Step
@@ -1121,6 +1129,26 @@ func TestFirstPatrolBeforeOdometry(t *testing.T) {
 					t.Fatalf("turned for %d ticks, missed %.2f m", turns, a.act.missed)
 				}
 			}},
+		{name: "curve at a wall", steps: []motion.Step{arc(0.2, 5), fwd(0.2, 1, 0.2, 0)}, gain: 1, odometry: true, ahead: wall, stoppedBy: "obstacle", secs: [2]float64{2.9, 3.6}, dist: [2]float64{0, 0.01},
+			check: func(t *testing.T, a *application, turns int) {
+				if turns < 25 || math.Abs(a.act.missed) > 0.01 {
+					t.Fatalf("turned for %d ticks, missed %.2f m", turns, a.act.missed)
+				}
+			}},
+		// As a phone or gamepad records it: one curve in many short steps.
+		{name: "short curves at a wall", steps: shortCurves, gain: 1, odometry: true, ahead: wall, stoppedBy: "obstacle", secs: [2]float64{2.9, 5.9}, dist: [2]float64{0, 0.01}},
+		// Both conditions are needed: 3 s, and 25 cm.
+		{name: "slow curve at a wall", steps: []motion.Step{arc(0.05, 4)}, gain: 1, odometry: true, ahead: wall, secs: [2]float64{3.9, 4.6}, dist: [2]float64{0, 0.01}},
+		{name: "fast curve at a wall", steps: []motion.Step{arc(0.3, 2.5)}, gain: 1, odometry: true, ahead: wall, secs: [2]float64{2.4, 3}, dist: [2]float64{0, 0.01}},
+		{name: "curves with a gap", steps: []motion.Step{arc(0.2, 5)}, gain: 1, odometry: true,
+			ahead: func(at time.Duration) float64 {
+				if at > 1500*time.Millisecond && at < 3*time.Second {
+					return math.Inf(1)
+				}
+				return 0.10
+			}, secs: [2]float64{4.9, 5.6}, dist: [2]float64{0.05, 0.4}},
+		{name: "curves with a turn between", steps: []motion.Step{arc(0.2, 2), {Motion: control.Motion{Z: 0.5}, Seconds: 0.5}, arc(0.2, 2)}, gain: 1, odometry: true, ahead: wall, secs: [2]float64{4.4, 5.2}, dist: [2]float64{0, 0.01}},
+		{name: "diagonal at a wall", steps: []motion.Step{{Motion: control.Motion{X: 0.1, Y: 0.2}, Seconds: 4, Distance: 0.8}}, gain: 1, odometry: true, ahead: wall, secs: [2]float64{3.9, 4.6}, dist: [2]float64{0, 0.01}},
 		{name: "tiny step at a wall", steps: []motion.Step{fwd(0.2, 0.5, 0.02, 0.1)}, gain: 1, odometry: true, ahead: wall, secs: [2]float64{0.4, 0.9}, dist: [2]float64{0, 0.01}},
 		// By time the second step would go 0.6 m.
 		{name: "second step is a goal", steps: []motion.Step{fwd(0.2, 1, 0.2, 0), fwd(0.3, 2, 0.3, 0)}, gain: 1, odometry: true, ahead: free, secs: [2]float64{2, 6}, dist: [2]float64{0.42, 0.62}},
@@ -1135,7 +1163,8 @@ func TestFirstPatrolBeforeOdometry(t *testing.T) {
 			if r.StoppedBy != tc.stoppedBy || r.Completed != (tc.stoppedBy == "") {
 				t.Fatalf("%+v", r)
 			}
-			if r.Seconds < tc.secs[0] || r.Seconds > tc.secs[1] || dist < tc.dist[0] || dist > tc.dist[1] {
+			// 18 ticks of 0.02 m add up to 0.36000000000000004.
+			if r.Seconds < tc.secs[0] || r.Seconds > tc.secs[1] || dist < tc.dist[0] || dist > tc.dist[1]+1e-9 {
 				t.Fatalf("took %.2f s, went %.2f m", r.Seconds, dist)
 			}
 			if tc.check != nil {

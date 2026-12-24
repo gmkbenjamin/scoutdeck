@@ -805,6 +805,7 @@ func (a *application) Patrol(parent context.Context, name string) error {
 func (a *application) runRoute(ctx context.Context, r motion.Route) motion.Result {
 	total := motion.Result{Kind: "patrol", Target: float64(len(r.Steps))}
 	started := time.Now()
+	var curve curveBlock
 	for i, s := range r.Steps {
 		a.act.mu.Lock()
 		a.act.step = i + 1
@@ -812,6 +813,7 @@ func (a *application) runRoute(ctx context.Context, r motion.Route) motion.Resul
 		// The first movement of a session makes the odometry valid.
 		goal, m, secs := s.Plan(a.sensors.tracker.OdometryValid())
 		if goal != nil {
+			curve = curveBlock{}
 			res := a.runGoal(ctx, *goal)
 			a.act.setMover(nil)
 			if res.StoppedBy == "obstacle" {
@@ -850,7 +852,7 @@ func (a *application) runRoute(ctx context.Context, r motion.Route) motion.Resul
 			}
 			continue
 		}
-		if reason, err := a.runTimed(ctx, newTimedRun(s, m, secs)); reason != "" {
+		if reason, err := a.runTimed(ctx, newTimedRun(s, m, secs, &curve)); reason != "" {
 			total.StoppedBy, total.Achieved = reason, float64(i)
 			if err != nil {
 				total.Error = err.Error()
@@ -863,13 +865,28 @@ func (a *application) runRoute(ctx context.Context, r motion.Route) motion.Resul
 	return total
 }
 
-// obstacleWait is how long a timed straight step waits for the way to clear.
+// obstacleWait is how long a timed straight step waits for the way to clear,
+// and how long a curve may be blocked before the patrol can end there.
 const obstacleWait = 3 * time.Second
 
+// curveLoss is the forward travel, in metres, that also has to be lost to the
+// obstacle before a blocked curve ends the patrol.
+const curveLoss = 0.25
+
+// curveBlock is an obstacle that has been in the way of a patrol's curves
+// without a break: for how long, and the metres not driven because of it. It
+// carries over to the next step, because a recording often holds one curve as
+// many very short ones.
+type curveBlock struct {
+	held time.Duration
+	lost float64
+}
+
 // timedRun decides when a step that is replayed by time has ended. Arcs,
-// pauses and tiny steps simply last as long as they were recorded. A straight
-// step also ends once it has covered its distance, and one that goes forward
-// waits while something is in the way.
+// pauses and tiny steps simply last as long as they were recorded, but an arc
+// that an obstacle has blocked for obstacleWait and cost curveLoss ends the
+// patrol. A straight step also ends once it has covered its distance, and one
+// that goes forward waits while something is in the way.
 type timedRun struct {
 	m        control.Motion
 	limit    time.Duration // the recorded time
@@ -889,10 +906,11 @@ type timedRun struct {
 	blocked      bool
 	blockedSince time.Time
 	missed       float64 // metres lost to an obstacle in a curve
+	curve        *curveBlock
 }
 
-func newTimedRun(s motion.Step, m control.Motion, secs float64) *timedRun {
-	r := &timedRun{m: m, limit: time.Duration(secs * float64(time.Second)), straight: s.Straight(), speed: math.Abs(m.X + m.Y), scale: 1}
+func newTimedRun(s motion.Step, m control.Motion, secs float64, curve *curveBlock) *timedRun {
+	r := &timedRun{m: m, curve: curve, limit: time.Duration(secs * float64(time.Second)), straight: s.Straight(), speed: math.Abs(m.X + m.Y), scale: 1}
 	if r.straight {
 		r.quota, r.limit = r.limit, time.Duration(s.Seconds*float64(time.Second))
 		r.goal = motion.Goal{Kind: motion.Drive, Target: s.Distance}
@@ -915,6 +933,10 @@ func (r *timedRun) next(p motion.Pose, odometry bool, rng motion.Range, now time
 		}
 		if r.blocked && !r.straight && r.m.Y > 0 && (r.m.X != 0 || r.m.Z != 0) {
 			r.missed += r.m.Y * dt.Seconds()
+			if r.m.Z != 0 {
+				r.curve.held += dt
+				r.curve.lost += r.m.Y * dt.Seconds()
+			}
 		}
 	}
 	r.at = now
@@ -935,7 +957,15 @@ func (r *timedRun) next(p motion.Pose, odometry bool, rng motion.Range, now time
 		return true, ""
 	}
 	r.blocked, r.holding = motion.Blocked(rng, now), false
+	if !r.blocked || r.m.Y <= 0 {
+		*r.curve = curveBlock{}
+	}
 	if !r.straight {
+		if r.m.Z != 0 && r.curve.held >= obstacleWait && r.curve.lost >= curveLoss {
+			// Why the patrol ends here, not a shift of what it drove before.
+			r.missed -= r.curve.lost
+			return true, "obstacle"
+		}
 		return false, ""
 	}
 	if out, limited := motion.Limit(r.m, rng, now); limited {
